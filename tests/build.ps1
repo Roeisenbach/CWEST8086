@@ -27,7 +27,7 @@ $failed = @()
 foreach ($t in Get-ChildItem tests -Filter *.cpp) {
     if ($Only -and ($Only -notcontains $t.BaseName)) { continue }
     $exe = Join-Path $out "$($t.BaseName).exe"
-    & g++ -O2 -std=c++17 -static -Isrc/engine $t.FullName @engine -lws2_32 -o $exe 2>&1 | Out-Host
+    & g++ -O2 -std=c++17 -static -Isrc/engine $t.FullName @engine -lws2_32 -lwinhttp -lbcrypt -o $exe 2>&1 | Out-Host
     if ($LASTEXITCODE -eq 0) { Write-Host "  ok    $($t.BaseName)" }
     else { Write-Host "  FAIL  $($t.BaseName)"; $failed += $t.BaseName }
 }

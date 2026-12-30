@@ -47,6 +47,7 @@
 #include <atomic>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <random>
 #include <set>
 #include <array>
@@ -54,6 +55,7 @@
 #include <thread>
 #include <array>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -299,11 +301,14 @@ struct Player
 };
 
 // Zombies are single warriors that belong to no group and are never scored;
-// they just make the arena hostile. One row each in the groups bar, no 1/2.
+// they just make the arena hostile. One row each in the groups bar, no 1/2 --
+// among the groups, in the same folders, and moved about the same way.
 struct Zombie
 {
     Survivor sv;                      // same editing / assembly machinery as a survivor
-    std::string name;                 // display name, independent of the file it came from
+    std::string name;                 // the file's name
+    std::string folder;               // the folder it is filed under, as a group's
+    bool     legacy = false;          // its files are in the old zombies\ directory (then folder is "")
     unsigned tint = 0xF2B549;
     int      speed = 2;               // cycles per turn, this zombie alone
     bool     heavy = false;           // ZOMBIE_H -- runs at double speed
@@ -342,6 +347,8 @@ static inline bool IsZombieRef(const Ref& r) { return r.player == kZombiePlayer 
 // into AppState::folders.
 static const int kFolderPlayer = -3;
 static inline bool IsFolderRef(const Ref& r) { return r.player == kFolderPlayer && r.slot >= 0; }
+
+static const int kLookMax = 24;        // rows of the lookup table
 
 struct AppState
 {
@@ -483,10 +490,10 @@ struct AppState
     char                breakPatterns[128] = "";  // "CD 20, F4" -- hex, comma separated
     bool                breakStartsWith = false;  // false: bytes appear anywhere in the instruction
     bool                breakOnTimeline = true;
-    // Pointer emphasis: the arena cell each of these registers points at gets a
-    // ring in its own colour. The segment half is fixed in practice, so only the
-    // offset matters -- see the note above ArenaPointerRings.
-    unsigned            hlMask = 0;         // bit i = kPointerPairs[i]; nothing by default
+    // The lookup table: expressions worked out for the inspected survivor. The
+    // ones in brackets are pointers, and the byte each points at is ringed.
+    char                look[kLookMax][64] = {};
+    int                 lookN = 0;
     unsigned            hlColor = 0xF2B549;
     // Every second instruction around IP shaded, so instruction boundaries
     // read straight off the arena.
@@ -509,8 +516,6 @@ static std::string g_StartWorkspace;     // the workspace open when the app last
 
 // Defined further down (gui_workspace.inl, gui_options.inl, gui_compete.inl),
 // but reached from the menus and the toolbar.
-static void DrawZombieSection();
-static void ZombieChip(int zi, float size);
 static bool WriteSurvivorFiles(Survivor& sv);
 static void NoteEdit();
 static void FocusArenaOnIp(int wi = -1);
@@ -520,7 +525,8 @@ static void CompetitionStartFolders(const std::vector<int>& groups, const std::v
 
 // A row of the groups bar by what it is rather than where it is, so it can be
 // found again after the lists change. kind: 0 group (slot -1) or one of its
-// survivors, 1 zombie (by file stem), 2 folder.
+// survivors, 1 zombie (by file stem; slot 1 when it is in the old zombies
+// directory), 2 folder.
 struct RefKey { int kind = -1; std::string folder, name; int slot = -1; };
 
 // Changes asked for from inside the groups list -- a menu item, a drop, a key
@@ -528,14 +534,13 @@ struct RefKey { int kind = -1; std::string folder, name; int slot = -1; };
 // rearranged while it is being walked.
 struct WsOp
 {
-    enum Kind { None, OpenWorkspace, PickWorkspace, CloseWorkspace, MoveGroups, MoveFolder, Rename,
-                NewFolder, NewGroup, NewZombie, Ungroup, Delete, Undo, Import, Paste, RunFolders, SortLoose };
+    enum Kind { None, OpenWorkspace, PickWorkspace, CloseWorkspace, MoveItems, Rename,
+                NewFolder, NewGroup, NewZombie, SwapKind, Ungroup, Delete, Undo, Redo, Import, Paste, RunFolders, SortLoose };
     Kind                     kind = None;
     std::vector<RefKey>      items;     // what it acts on
     std::vector<std::string> paths;     // Import: files from outside; RunFolders: the folders
     std::string              folder;    // destination, or the folder acted on
-    std::string              name;      // a new name; MoveFolder: the folder that moves
-    bool                     zombies = false;   // Import / Paste into the zombie list
+    std::string              name;      // a new name
 };
 static std::vector<WsOp> g_WsOps;
 static void QueueWsOp(const WsOp& op) { g_WsOps.push_back(op); }
@@ -554,8 +559,7 @@ struct InlineRename
 };
 static InlineRename g_Rename;
 
-// The groups bar had the last click, so the list keys (Ctrl+A, F2, Delete,
-// Ctrl+Z, Ctrl+C) act on it.
+// The groups bar had the last click, so Ctrl+A and F2 act on it.
 static bool g_GroupsFocus = false;
 
 // The warrior whose IP the arena keeps centred on (Follow IP), or -1.
@@ -953,12 +957,14 @@ struct FolderIndexCache
 {
     unsigned folderGen = 0, playerGen = 0;
     int    frame = -1;
-    size_t nPlayers = 0, nFolders = 0;
+    size_t nPlayers = 0, nFolders = 0, nZombies = 0;
     std::unordered_map<std::string, int>              index;     // lower path -> folder
     std::unordered_map<std::string, std::vector<int>> children;  // lower parent -> folders, by leaf
     std::unordered_map<std::string, std::vector<int>> inFolder;  // lower path ("" = loose) -> groups, load order
     std::unordered_map<std::string, std::vector<int>> byName;    // the same, by name
     std::unordered_map<std::string, std::vector<int>> under;     // lower path -> groups in it and below
+    std::unordered_map<std::string, std::vector<int>> zombIn;    // the same two for zombies, by name
+    std::unordered_map<std::string, std::vector<int>> zombUnder;
 };
 static FolderIndexCache g_FolderIdx;
 
@@ -993,9 +999,11 @@ static const FolderIndexCache& FolderIdx()
 {
     FolderIndexCache& c = g_FolderIdx;
     if (c.folderGen == g_FolderGen && c.playerGen == g_PlayerGen && c.frame == g_FrameNo &&
-        c.nPlayers == g_App.players.size() && c.nFolders == g_App.folders.size())
+        c.nPlayers == g_App.players.size() && c.nFolders == g_App.folders.size() &&
+        c.nZombies == g_App.zombies.size())
         return c;
     c.index.clear(); c.children.clear(); c.inFolder.clear(); c.byName.clear(); c.under.clear();
+    c.zombIn.clear(); c.zombUnder.clear();
     const int nf = (int)g_App.folders.size(), np = (int)g_App.players.size();
     std::vector<std::string> lowPath((size_t)nf), lowLeaf((size_t)nf);
     for (int i = 0; i < nf; i++)
@@ -1027,6 +1035,18 @@ static const FolderIndexCache& FolderIdx()
         std::stable_sort(v.begin(), v.end(), [&](int a, int b) { return lowName[(size_t)a] < lowName[(size_t)b]; });
         c.byName[kv.first] = std::move(v);
     }
+    for (int z = 0; z < (int)g_App.zombies.size(); z++)
+    {
+        const std::string zf = ToLower(g_App.zombies[(size_t)z].folder);
+        if (zf.empty() || !c.index.count(zf)) { c.zombIn[std::string()].push_back(z); continue; }
+        c.zombIn[zf].push_back(z);
+        for (std::string up = zf; !up.empty(); up = FolderParent(up)) c.zombUnder[up].push_back(z);
+    }
+    for (auto& kv : c.zombIn)
+        std::stable_sort(kv.second.begin(), kv.second.end(), [](int a, int b) {
+            return ToLower(g_App.zombies[(size_t)a].name) < ToLower(g_App.zombies[(size_t)b].name);
+        });
+    c.nZombies = g_App.zombies.size();
     c.folderGen = g_FolderGen;
     c.playerGen = g_PlayerGen;
     c.frame = g_FrameNo;
@@ -1091,6 +1111,17 @@ static std::vector<int> GroupsUnder(const std::string& folder)
     return FolderIdxGet(FolderIdx().under, ToLower(folder));
 }
 
+// The zombies filed directly in one folder, by name, and those anywhere under it.
+static std::vector<int> ZombiesIn(const std::string& folder)
+{
+    return FolderIdxGet(FolderIdx().zombIn, ToLower(folder));
+}
+static std::vector<int> ZombiesUnder(const std::string& folder)
+{
+    if (folder.empty()) return std::vector<int>();
+    return FolderIdxGet(FolderIdx().zombUnder, ToLower(folder));
+}
+
 // The folders directly inside one, by name.
 static std::vector<int> FolderChildren(const std::string& parent)
 {
@@ -1127,15 +1158,6 @@ static RefKey FolderKey(int fi)
     if (fi < 0 || fi >= (int)g_App.folders.size()) return k;
     k.kind = 2; k.folder = g_App.folders[fi].path;
     return k;
-}
-
-static void QueueFolderMove(const std::vector<int>& players, const std::string& folder)
-{
-    WsOp op;
-    op.kind = WsOp::MoveGroups;
-    for (int p : players) op.items.push_back(GroupKey(p));
-    op.folder = folder;
-    QueueWsOp(op);
 }
 
 #include "gui/gui_editor.inl"   // listing / re-assembly / assembled preview
@@ -1309,7 +1331,7 @@ static void AutoSaveTick()
 static std::vector<Ref> FlatRows()
 {
     // In the order the groups bar draws them -- in each folder its folders
-    // first, then its groups -- and without anything folded away, so a
+    // first, then its groups, then its zombies -- and without anything folded away, so a
     // shift-range selects exactly the rows between the two clicks and nothing
     // out of sight.
     struct Walk {
@@ -1325,6 +1347,7 @@ static std::vector<Ref> FlatRows()
                 Ref r; r.player = p; r.slot = -1; rows.push_back(r);
                 for (int s = 0; s < kSlotCount; s++) { Ref q; q.player = p; q.slot = s; rows.push_back(q); }
             }
+            for (int z : ZombiesIn(parent)) { Ref r; r.player = kZombiePlayer; r.slot = z; rows.push_back(r); }
         }
     };
     std::vector<Ref> rows;
@@ -1388,9 +1411,10 @@ static bool RefEnabled(const Ref& r)
         return (r.slot < (int)g_App.zombies.size()) && g_App.zombies[r.slot].sv.enabled;
     if (IsFolderRef(r))
     {
-        // a folder counts as active while any group in it is
+        // a folder counts as active while anything in it is
         if (r.slot >= (int)g_App.folders.size()) return false;
         for (int p : GroupsUnder(g_App.folders[r.slot].path)) if (g_App.players[p].enabled) return true;
+        for (int z : ZombiesUnder(g_App.folders[r.slot].path)) if (g_App.zombies[z].sv.enabled) return true;
         return false;
     }
     if (r.player < 0 || r.player >= (int)g_App.players.size()) return false;
@@ -1414,6 +1438,7 @@ static void SetRefEnabled(const Ref& r, bool on)
             Ref g; g.player = gp; g.slot = -1;
             SetRefEnabled(g, on);
         }
+        for (int z : ZombiesUnder(g_App.folders[r.slot].path)) g_App.zombies[z].sv.enabled = on;
         return;
     }
     if (r.player < 0 || r.player >= (int)g_App.players.size()) return;
@@ -1456,8 +1481,8 @@ static void ToggleRefEnabled(const Ref& r)
     }
     if (IsFolderRef(r))
     {
-        g_App.status = FolderLeaf(g_App.folders[r.slot].path) + (RefEnabled(r) ? ": every group active"
-                                                                              : ": every group out");
+        g_App.status = FolderLeaf(g_App.folders[r.slot].path) + (RefEnabled(r) ? ": everything in it active"
+                                                                              : ": everything in it out");
         return;
     }
     if (r.player < 0 || r.player >= (int)g_App.players.size()) return;
@@ -1620,7 +1645,12 @@ static bool ReadBinaryFile(const std::string& path, std::vector<unsigned char>& 
     return true;
 }
 
-#include "gui/gui_workspace.inl"   // the workspace folder: reading, writing, watching, undoable delete
+#include "gui/gui_workspace.inl"   // the workspace folder: reading, writing, watching, undo
+#ifdef CWEST_TEST_HOOKS
+#include "gui/gui_testdrive.inl"   // test builds: plays a script of clicks and keys
+#else
+#define TestRow(r, mn, mx) ((void)0)
+#endif
 #include "gui/gui_export.inl"      // copies of survivors as .asm or binaries, with the warnings
 
 // -----------------------------------------------------------------------------
@@ -1717,6 +1747,16 @@ static void SeparateSameNames(std::vector<cw::WarriorGroup>& groups, const std::
     }
 }
 
+// A zombie's name in a war: its own, and its folder's too where another zombie
+// has the same.
+static std::string ZombieWarName(const Zombie& z)
+{
+    int same = 0;
+    for (const Zombie& o : g_App.zombies) if (ToLower(o.name) == ToLower(z.name)) same++;
+    if (same < 2) return z.name;
+    return z.name + " [" + (z.folder.empty() ? std::string(z.legacy ? "zombies" : "top") : z.folder) + "]";
+}
+
 static std::vector<cw::WarriorGroup> BuildGroups()
 {
     std::vector<cw::WarriorGroup> groups;
@@ -1750,7 +1790,7 @@ static std::vector<cw::WarriorGroup> BuildGroups()
     {
         if (!zb.runnable()) continue;
         cw::WarriorData wd;
-        wd.name = zb.name.empty() ? zb.sv.name : zb.name;
+        wd.name = ZombieWarName(zb);
         wd.code.assign(zb.sv.bin.begin(), zb.sv.bin.end());
         wd.type  = zb.heavy ? cw::WarriorType::ZOMBIE_H : cw::WarriorType::ZOMBIE;
         wd.speed = zb.speed;
@@ -2525,11 +2565,11 @@ static float CollapsedGroupsWidth()
 
 // Where files dropped on the window would land, by what is under the mouse:
 // rebuilt every frame as the rows are drawn, read by the drop callback.
-struct DropZone { ImVec2 mn, mx; std::string folder; bool zombies; };
+struct DropZone { ImVec2 mn, mx; std::string folder; };
 static std::vector<DropZone> g_DropZones, g_DropZonesBuild;
-static void AddDropZone(const ImVec2& mn, const ImVec2& mx, const std::string& folder, bool zombies)
+static void AddDropZone(const ImVec2& mn, const ImVec2& mx, const std::string& folder)
 {
-    DropZone z; z.mn = mn; z.mx = mx; z.folder = folder; z.zombies = zombies;
+    DropZone z; z.mn = mn; z.mx = mx; z.folder = folder;
     g_DropZonesBuild.push_back(z);
 }
 
@@ -2566,10 +2606,32 @@ static void QueueMove(const std::vector<RefKey>& items, const std::string& folde
 {
     if (!CanMoveInto(items, folder)) { g_App.status = "A folder can't go inside itself"; return; }
     WsOp op;
-    op.kind = WsOp::MoveGroups;
+    op.kind = WsOp::MoveItems;
     op.items = items;
     op.folder = folder;
     QueueWsOp(op);
+}
+
+static void QueueSwapKind(const std::vector<RefKey>& items)
+{
+    WsOp op;
+    op.kind = WsOp::SwapKind;
+    op.items = items;
+    QueueWsOp(op);
+}
+
+// Cut / Copy / Paste of one row's menu -- on the whole selection when the row
+// is part of it.
+static void ClipboardMenu(const Ref& row, const std::string& pasteInto)
+{
+    const bool cut = ImGui::MenuItem("Cut", "Ctrl+X");
+    const bool copy = ImGui::MenuItem("Copy", "Ctrl+C");
+    if (cut || copy)
+    {
+        if (!IsSelected(row)) { g_App.selection.assign(1, row); g_App.anchor = row; }
+        if (cut) CutSelectionToClipboard(); else CopySelectionToClipboard();
+    }
+    if (ImGui::MenuItem("Paste here", "Ctrl+V")) QueueWsOp(WsOp::Paste, pasteInto);
 }
 
 static void QueueDelete(const std::vector<RefKey>& items)
@@ -2854,16 +2916,11 @@ static void SharedContextMenu(const Ref& row)
     if (ImGui::MenuItem("Active", "Ctrl+Q", allActive)) SetSelectionActive(!allActive);
     if (ImGui::MenuItem("Only these active")) ActivateOnlySelection();
     ImGui::Separator();
-    bool movable = false;
-    for (const RefKey& k : items) if (k.kind == 0 || k.kind == 2) movable = true;
-    if (movable)
-    {
-        std::vector<RefKey> mv;
-        for (const RefKey& k : items) if (k.kind == 0 || k.kind == 2) mv.push_back(k);
-        MoveToFolderMenu(mv, std::string("\x01"));
-        RunAgainstFoldersMenu(items);
-    }
+    MoveToFolderMenu(items, std::string("\x01"));
+    RunAgainstFoldersMenu(items);
     ImGui::Separator();
+    if (ImGui::MenuItem("Cut", "Ctrl+X")) CutSelectionToClipboard();
+    if (ImGui::MenuItem("Copy", "Ctrl+C")) CopySelectionToClipboard();
     if (ImGui::MenuItem("Export...")) ExportOpen(ExportKeysFor(row));
     ImGui::Separator();
     if (ImGui::MenuItem("Delete", "Del")) QueueDelete(items);
@@ -2897,60 +2954,6 @@ static void InlineRenameField(const ImVec2& mn, const ImVec2& mx)
     else if (escaped) g_Rename = InlineRename();
 }
 
-// A row that was just deleted, struck through and fading, with a way back.
-static void DrawGhostRow(const GhostRow& g, float alpha, bool newest, float rowH)
-{
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 o = ImGui::GetCursorScreenPos();
-    const float w = ImGui::GetContentRegionAvail().x;
-    const ImVec2 mn = o, mx(o.x + w, o.y + rowH);
-    dl->AddRectFilled(mn, mx, HexU(Col::Danger, 0.07f * alpha), 7 * g_Scale);
-    const float av = 20.0f * g_Scale;
-    const ImVec2 amn(mn.x + 6 * g_Scale, mn.y + (rowH - av) * 0.5f), amx(amn.x + av, amn.y + av);
-    if (g.kind == 1) DrawGlyphFolder(dl, ImVec2(amn.x + av * 0.5f, amn.y + av * 0.5f), 5.0f * g_Scale, HexU(Col::TextDim, alpha * 0.7f));
-    else             dl->AddRect(amn, amx, HexU(g.tint, 0.5f * alpha), 5 * g_Scale, 0, 1.2f);
-    const ImVec2 ts = ImGui::CalcTextSize(g.label.c_str());
-    const float tx = amx.x + 9 * g_Scale, ty = mn.y + (rowH - ts.y) * 0.5f;
-    const float clipX = newest ? mx.x - ImGui::CalcTextSize("Undo").x - 24 * g_Scale : mx.x - 6 * g_Scale;
-    dl->PushClipRect(mn, ImVec2(clipX, mx.y), true);
-    dl->AddText(ImVec2(tx, ty), HexU(Col::TextDim, 0.8f * alpha), g.label.c_str());
-    dl->AddLine(ImVec2(tx, ty + ts.y * 0.55f), ImVec2(tx + ts.x, ty + ts.y * 0.55f), HexU(Col::Danger, 0.8f * alpha), 1.2f);
-    dl->PopClipRect();
-    if (newest)
-    {
-        const char* u = "Undo";
-        const ImVec2 us = ImGui::CalcTextSize(u);
-        ImGui::SetCursorScreenPos(ImVec2(mx.x - us.x - 16 * g_Scale, mn.y + (rowH - us.y - 4 * g_Scale) * 0.5f));
-        ImGui::PushID(g.label.c_str());
-        BtnState b = BareButton("##undo", ImVec2(us.x + 10 * g_Scale, us.y + 4 * g_Scale));
-        dl->AddRectFilled(b.mn, b.mx, HexU(b.hovered ? Col::Bg3 : Col::Bg2, alpha), 5 * g_Scale);
-        dl->AddText(ImVec2(b.mn.x + 5 * g_Scale, b.mn.y + 2 * g_Scale), HexU(Col::Accent, alpha), u);
-        if (b.hovered) ImGui::SetTooltip("Bring it back (Ctrl+Z)");
-        if (b.clicked) QueueWsOp(WsOp::Undo);
-        ImGui::PopID();
-    }
-    ImGui::SetCursorScreenPos(ImVec2(o.x, mx.y + 2 * g_Scale));
-    ImGui::Dummy(ImVec2(0, 0));
-    ImGui::SetCursorScreenPos(ImVec2(o.x, mx.y + 2 * g_Scale));
-}
-
-// The ghosts of one list (kind 0 groups / 1 folders of `folder`), by the
-// position they had.
-struct GhostRef { const GhostRow* row; float alpha; bool newest; };
-static std::vector<GhostRef> GhostsOf(int kind, const std::string& folder)
-{
-    std::vector<GhostRef> out;
-    for (size_t b = 0; b < g_Trash.size(); b++)
-    {
-        const float a = GhostAlpha(g_Trash[b]);
-        if (a <= 0.0f) continue;
-        for (const GhostRow& g : g_Trash[b].ghosts)
-            if (g.kind == kind && ToLower(g.folder) == ToLower(folder))
-                out.push_back(GhostRef{ &g, a, b + 1 == g_Trash.size() });
-    }
-    return out;
-}
-
 static void SurvivorSlotButton(int pi, int si, float size, ImDrawFlags corners = ImDrawFlags_RoundCornersAll)
 {
     AppState& S = g_App;
@@ -2961,6 +2964,7 @@ static void SurvivorSlotButton(int pi, int si, float size, ImDrawFlags corners =
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImGui::PushID(si);
     BtnState b = BareButton("##slot", ImVec2(size, size));
+    TestRow(ref, b.mn, b.mx);
     const unsigned slotTint = pl.twoTone ? (si == 1 ? pl.tint2 : pl.tint)
                                          : SlotTint(pl.tint, si);
 
@@ -3065,6 +3069,7 @@ static void SurvivorSlotButton(int pi, int si, float size, ImDrawFlags corners =
             ImGui::Separator();
             if (ImGui::MenuItem("Active", "Ctrl+Q", active)) ToggleRefEnabled(ref);
             if (ImGui::MenuItem("Save", "Ctrl+S")) SaveSurvivor(ref);
+            ClipboardMenu(ref, pl.folder);
             if (ImGui::MenuItem("Export...")) ExportOpen(ExportKeysFor(ref));
             if (ImGui::MenuItem("Reveal in Explorer")) RevealInExplorer(PathExists(sv.asmPath) ? sv.asmPath : sv.binPath);
             ImGui::Separator();
@@ -3130,7 +3135,8 @@ static void DrawPlayerRow(int pi, float rowH)
     const ImVec2 rowMax = ImGui::GetItemRectMax();
     const bool rowHovered = ImGui::IsItemHovered();
     const bool rowHeld = ImGui::IsItemActive();
-    AddDropZone(rowMin, rowMax, pl.folder, false);
+    AddDropZone(rowMin, rowMax, pl.folder);
+    TestRow(ref, rowMin, rowMax);
 
     // a group row can be dragged onto a folder, or onto another group to join
     // whatever folder that one is in
@@ -3160,7 +3166,7 @@ static void DrawPlayerRow(int pi, float rowH)
         const ImVec2 nsz   = ImGui::CalcTextSize(pl.name.c_str());
         const float  textY = rowMin.y + (rowH - nsz.y) * 0.5f;
         dl->PushClipRect(ImVec2(rowMin.x, rowMin.y), ImVec2(nameClip, rowMax.y), true);
-        dl->AddText(ImVec2(textX, textY), HexU(pl.enabled ? Col::Text : Col::TextDim), pl.name.c_str());
+        dl->AddText(ImVec2(textX, textY), HexU(pl.enabled ? Col::Text : Col::TextDim, IsCutRow(ref) ? 0.45f : 1.0f), pl.name.c_str());
         dl->PopClipRect();
     }
 
@@ -3208,8 +3214,10 @@ static void DrawPlayerRow(int pi, float rowH)
             const std::vector<RefKey> items = ItemsForAction(ref);
             MoveToFolderMenu(items, pl.folder);
             RunAgainstFoldersMenu(items);
+            if (ImGui::MenuItem("Make it zombies")) QueueSwapKind(items);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Each of its survivors becomes a zombie: in every war, never scored");
             ImGui::Separator();
-            if (ImGui::MenuItem("Copy", "Ctrl+C")) { S.selection.assign(1, ref); CopySelectionToClipboard(); }
+            ClipboardMenu(ref, pl.folder);
             if (ImGui::MenuItem("Export...")) ExportOpen(ExportKeysFor(ref));
             if (ImGui::MenuItem("Reveal in Explorer"))
             {
@@ -3300,8 +3308,11 @@ static void DrawFolderRow(int fi, float rowH)
     GroupFolder& f = S.folders[fi];
     const std::string path = f.path;
     const std::vector<int> members = GroupsUnder(path);
+    const std::vector<int> dead = ZombiesUnder(path);
     int on = 0;
     for (int p : members) if (S.players[p].enabled) on++;
+    for (int z : dead) if (S.zombies[z].sv.enabled) on++;
+    const int total = (int)members.size() + (int)dead.size();
     Ref ref; ref.player = kFolderPlayer; ref.slot = fi;
     const bool selected = IsSelected(ref);
 
@@ -3318,7 +3329,8 @@ static void DrawFolderRow(int fi, float rowH)
     ImGui::PopStyleColor(3);
     const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
     const bool hovered = ImGui::IsItemHovered();
-    AddDropZone(mn, mx, path, false);
+    AddDropZone(mn, mx, path);
+    TestRow(ref, mn, mx);
     if (selected)
     {
         dl->AddRectFilled(mn, mx, HexU(Col::Accent, hovered ? 0.20f : 0.15f), 7.0f * g_Scale);
@@ -3333,7 +3345,7 @@ static void DrawFolderRow(int fi, float rowH)
     if (CheckLongPress(clicked)) ToggleRefEnabled(ref);
     DrawLongPressHint(mn, mx);
 
-    const bool dim = !members.empty() && on == 0;
+    const bool dim = total > 0 && on == 0;
     const ImU32 ink = HexU(dim ? Col::TextDim : Col::Text, dim ? 0.8f : 1.0f);
     if (dropHot) dl->AddRect(mn, mx, HexU(Col::Accent, 0.9f), 5 * g_Scale, 0, 1.5f);
 
@@ -3353,9 +3365,8 @@ static void DrawFolderRow(int fi, float rowH)
 
     // how many are active, out of how many
     char cnt[24];
-    if (members.empty())                   snprintf(cnt, sizeof(cnt), "0");
-    else if (on == (int)members.size())    snprintf(cnt, sizeof(cnt), "%d", (int)members.size());
-    else                                   snprintf(cnt, sizeof(cnt), "%d/%d", on, (int)members.size());
+    if (on == total) snprintf(cnt, sizeof(cnt), "%d", total);
+    else             snprintf(cnt, sizeof(cnt), "%d/%d", on, total);
     ImGui::PushFont(NULL, ImGui::GetFontSize() * 0.86f);
     const ImVec2 cs = ImGui::CalcTextSize(cnt);
     const float  pillW = cs.x + 12 * g_Scale, pillH = cs.y + 3 * g_Scale;
@@ -3370,14 +3381,15 @@ static void DrawFolderRow(int fi, float rowH)
     {
         const ImVec2 ns = ImGui::CalcTextSize(leaf.c_str());
         dl->PushClipRect(mn, ImVec2(pmn.x - 6 * g_Scale, mx.y), true);
-        dl->AddText(ImVec2(mn.x + 36 * g_Scale, mn.y + (rowH - ns.y) * 0.5f), ink, leaf.c_str());
+        dl->AddText(ImVec2(mn.x + 36 * g_Scale, mn.y + (rowH - ns.y) * 0.5f),
+                    IsCutRow(ref) ? HexU(Col::TextDim, 0.5f) : ink, leaf.c_str());
         dl->PopClipRect();
     }
 
     if (hovered && !ImGui::IsAnyItemActive() && !renaming)
-        ImGui::SetTooltip("%s - %d group(s), %d active\n\nClick: select and %s\nHold: %s every group in it\n"
-                          "Drop groups or folders here to move them in\nF2: rename   Del: delete",
-                          path.c_str(), (int)members.size(), on,
+        ImGui::SetTooltip("%s - %d group(s), %d zombie(s), %d active\n\nClick: select and %s\nHold: %s everything in it\n"
+                          "Drop rows here to move them in\nF2: rename   Del: delete",
+                          path.c_str(), (int)members.size(), (int)dead.size(), on,
                           f.collapsed ? "unfold" : "fold", on ? "take out" : "make active");
 
     if (ImGui::BeginPopupContextItem("##fctx"))
@@ -3390,11 +3402,11 @@ static void DrawFolderRow(int fi, float rowH)
             if (ImGui::MenuItem("Rename", "F2")) BeginInlineRename(ref);
             if (ImGui::MenuItem("New folder inside")) QueueWsOp(WsOp::NewFolder, path);
             if (ImGui::MenuItem("New group inside"))  QueueWsOp(WsOp::NewGroup, path);
+            if (ImGui::MenuItem("New zombie inside")) QueueWsOp(WsOp::NewZombie, path);
             ImGui::Separator();
-            if (ImGui::MenuItem("Every group active", NULL, !members.empty() && on == (int)members.size(),
-                                !members.empty()))
+            if (ImGui::MenuItem("Everything in it active", NULL, total > 0 && on == total, total > 0))
                 ToggleRefEnabled(ref);
-            if (ImGui::MenuItem("Only this folder active", NULL, false, !members.empty()))
+            if (ImGui::MenuItem("Only this folder active", NULL, false, total > 0))
             {
                 S.selection.assign(1, ref);
                 ActivateOnlySelection();
@@ -3408,7 +3420,7 @@ static void DrawFolderRow(int fi, float rowH)
             const std::vector<RefKey> items = ItemsForAction(ref);
             MoveToFolderMenu(items, FolderParent(path));
             ImGui::Separator();
-            if (ImGui::MenuItem("Paste here", "Ctrl+V")) QueueWsOp(WsOp::Paste, path);
+            ClipboardMenu(ref, path);
             if (ImGui::MenuItem("Export...")) ExportOpen(ExportKeysFor(ref));
             if (ImGui::MenuItem("Reveal in Explorer")) RevealInExplorer(TreeDir(kSurvDir, path));
             if (ImGui::MenuItem("Ungroup  (keep what is inside)")) QueueWsOp(WsOp::Ungroup, path);
@@ -3446,20 +3458,227 @@ static bool RowOutOfSight(const Ref& ref, float rowH)
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// Zombie rows. A zombie is one file among the groups: the same row, with one
+// speed pill where a group has its two survivors.
+// -----------------------------------------------------------------------------
+static float g_ZombieDragAcc = 0.0f;   // pixels banked while dragging a speed pill
+
+// The cycles a zombie really gets per turn: its speed, twice over when it is
+// heavy (the engine doubles a ZOMBIE_H's speed -- see War's zombie turn).
+static int ZombieCycles(const Zombie& z) { return z.speed * (z.heavy ? 2 : 1); }
+
+// One zombie as a single chip, for the collapsed groups strip. Zombies have no
+// second survivor, so the row is one chip wide with the same gestures.
+static void ZombieChip(int zi, float size)
+{
+    AppState& S = g_App;
+    if (zi < 0 || zi >= (int)S.zombies.size()) return;
+    Zombie& z = S.zombies[zi];
+    Ref ref; ref.player = kZombiePlayer; ref.slot = zi;
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImGui::PushID(4000 + zi);
+    BtnState b = BareButton("##zchip", ImVec2(size, size));
+
+    bool clicked = b.clicked;
+    if (CheckLongPress(clicked)) ToggleRefEnabled(ref);
+
+    const bool selected = IsSelected(ref);
+    ImU32 bg, fg, border = 0;
+    if (!z.sv.enabled)      { bg = HexU(Col::Bg2, 0.7f); fg = HexU(Col::TextDim); border = HexU(z.tint, selected ? 0.95f : 0.55f); }
+    else if (selected)      { bg = HexU(b.held ? Col::Bg4 : (b.hovered ? Col::Bg3 : Col::Bg2));
+                              fg = HexU(z.tint); border = HexU(z.tint, 0.95f); }
+    else                    { bg = HexU(z.tint, b.hovered ? 1.0f : 0.85f); fg = HexU(Col::Bg0); }
+
+    const float r = 6.0f * g_Scale;
+    dl->AddRectFilled(b.mn, b.mx, bg, r);
+    if (border) dl->AddRect(b.mn, b.mx, border, r, 0, 1.4f);
+    const char* lbl = z.heavy ? "H" : "Z";
+    const ImVec2 ts = ImGui::CalcTextSize(lbl);
+    dl->AddText(ImVec2((b.mn.x + b.mx.x - ts.x) * 0.5f, (b.mn.y + b.mx.y - ts.y) * 0.5f), fg, lbl);
+    DrawLongPressHint(b.mn, b.mx);
+
+    if (b.hovered) ImGui::SetTooltip("%s  x%d%s  -  %s", z.name.c_str(), ZombieCycles(z),
+                                     z.heavy ? "  (heavy)" : "", z.sv.enabled ? "active" : "not active");
+    if (clicked) HandleRowClick(ref, true);
+    ImGui::PopID();
+}
+
+static void DrawZombieRow(int zi, float rowH)
+{
+    AppState& S = g_App;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    Zombie& z = S.zombies[zi];
+    Ref ref; ref.player = kZombiePlayer; ref.slot = zi;
+
+    ImGui::PushID("zombie");
+    ImGui::PushID(zi);
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+
+    const bool selected = IsSelected(ref);
+    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0, 0, 0, 0));
+    bool clicked = ImGui::Selectable("##zrow", selected, ImGuiSelectableFlags_AllowOverlap, ImVec2(avail, rowH));
+    ImGui::PopStyleColor(3);
+    const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+    const bool rowHovered = ImGui::IsItemHovered(), rowHeld = ImGui::IsItemActive();
+    AddDropZone(mn, mx, z.folder);
+    TestRow(ref, mn, mx);
+    RowDragSource(ref, z.name.c_str());
+    const bool dropHot = RowDropTarget(z.folder);
+    if (CheckLongPress(clicked)) ToggleRefEnabled(ref);
+    if (selected)
+    {
+        dl->AddRectFilled(mn, mx, HexU(Col::Accent, rowHovered ? 0.20f : 0.15f), 7 * g_Scale);
+        dl->AddRect(mn, mx, HexU(Col::Accent, 0.35f), 7 * g_Scale, 0, 1.0f);
+    }
+    else if (rowHovered || rowHeld)
+        dl->AddRectFilled(mn, mx, HexU(rowHeld ? Col::Bg3 : Col::Bg2), 7 * g_Scale);
+    if (dropHot) dl->AddRect(mn, mx, HexU(Col::Accent, 0.6f), 7 * g_Scale, 0, 1.2f);
+    DrawLongPressHint(mn, mx);
+    const bool renaming = RenamingRef(ref);
+    const float pale = IsCutRow(ref) ? 0.45f : 1.0f;
+
+    // Attached here, not further down: BeginPopupContextItem hangs off
+    // whatever item was submitted last, and below this point that is the
+    // speed pill rather than the row.
+    if (ImGui::BeginPopupContextItem("##zctx"))
+    {
+        if (MultiSelected(ref)) SharedContextMenu(ref);
+        else
+        {
+            ImGui::TextDisabled("%s", z.name.c_str());
+            ImGui::Separator();
+            if (ImGui::MenuItem("Rename", "F2")) BeginInlineRename(ref);
+            float zc[3] = { ((z.tint >> 16) & 0xFF) / 255.0f,
+                            ((z.tint >>  8) & 0xFF) / 255.0f,
+                            ( z.tint        & 0xFF) / 255.0f };
+            if (ImGui::ColorEdit3("Colour", zc,
+                                  ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_PickerHueWheel))
+                z.tint = ((unsigned)(zc[0] * 255.0f + 0.5f) << 16) |
+                         ((unsigned)(zc[1] * 255.0f + 0.5f) <<  8) |
+                          (unsigned)(zc[2] * 255.0f + 0.5f);
+            ImGui::Separator();
+            ImGui::MenuItem("Heavy (double speed)", NULL, &z.heavy);
+            if (ImGui::MenuItem("Active", "Ctrl+Q", z.sv.enabled)) ToggleRefEnabled(ref);
+            const std::vector<RefKey> items = ItemsForAction(ref);
+            MoveToFolderMenu(items, z.folder);
+            if (ImGui::MenuItem("Make it a survivor")) QueueSwapKind(items);
+            ImGui::Separator();
+            ClipboardMenu(ref, z.folder);
+            if (ImGui::MenuItem("Export...")) ExportOpen(ExportKeysFor(ref));
+            if (ImGui::MenuItem("Reveal in Explorer"))
+                RevealInExplorer(PathExists(z.sv.asmPath) ? z.sv.asmPath : z.sv.binPath);
+            ImGui::Separator();
+            if (ImGui::MenuItem("Delete", "Del")) QueueDelete(items);
+        }
+        ImGui::EndPopup();
+    }
+
+    // Speed reads as a small pill rather than a framed slider -- a row has no
+    // room for one, and drag-to-change is the same gesture anyway. It shows
+    // what the zombie really gets: a heavy x2 is x4.
+    char sp[8];
+    snprintf(sp, sizeof(sp), "x%d", ZombieCycles(z));
+    const float pillW = ImMax(ImGui::CalcTextSize("x16").x + 12 * g_Scale, 26.0f * g_Scale);
+    const float pillH = ImGui::GetTextLineHeight() + 4 * g_Scale;
+
+    const float av = 20.0f * g_Scale;
+    const ImVec2 amn(mn.x + 6 * g_Scale, mn.y + (rowH - av) * 0.5f), amx(amn.x + av, amn.y + av);
+    const ImVec2 nsz = ImGui::CalcTextSize(z.name.c_str());
+    const float tx = amx.x + 9 * g_Scale, tyy = mn.y + (rowH - nsz.y) * 0.5f;
+    const float nameClip = mx.x - pillW - 12 * g_Scale;
+    if (!renaming)
+    {
+        dl->PushClipRect(mn, ImVec2(nameClip, mx.y), true);
+        dl->AddText(ImVec2(tx, tyy), HexU(z.sv.enabled ? Col::Text : Col::TextDim, pale), z.name.c_str());
+        dl->PopClipRect();
+    }
+
+    if (rowHovered && !ImGui::IsAnyItemActive())
+        ImGui::SetTooltip("%s%s - a zombie, %s%s\n%s\n\nClick: open in the editor   Ctrl / Shift + click: multi-select\n"
+                          "Click the square or hold the row: %s\n"
+                          "F2: rename   Del: delete   drag: move to a folder   right-click: colour, heavy",
+                          z.name.c_str(), z.heavy ? "  (heavy - double speed)" : "",
+                          z.sv.enabled ? "active" : "not active",
+                          z.folder.empty() ? "" : (", in " + z.folder).c_str(),
+                          z.sv.asmPath.c_str(),
+                          z.sv.enabled ? "take it out" : "make it active");
+
+    // avatar, like a group's: solid when active, an outline when not, and
+    // a click on it is the switch
+    {
+        ImGui::SetCursorScreenPos(amn);
+        BtnState ab = BareButton("##zavatar", ImVec2(av, av));
+        if (z.sv.enabled) dl->AddRectFilled(amn, amx, HexU(z.tint, (ab.hovered ? 1.0f : 0.92f) * pale), av * 0.5f);
+        else
+        {
+            dl->AddRectFilled(amn, amx, HexU(ab.hovered ? Col::Bg3 : Col::Bg2), av * 0.5f);
+            dl->AddRect(amn, amx, HexU(z.tint, ab.hovered ? 0.9f : 0.6f), av * 0.5f, 0, 1.5f);
+        }
+        const char* zl = z.heavy ? "H" : "Z";
+        const ImVec2 zs = ImGui::CalcTextSize(zl);
+        dl->AddText(ImVec2((amn.x + amx.x - zs.x) * 0.5f, (amn.y + amx.y - zs.y) * 0.5f),
+                    z.sv.enabled ? HexU(Col::Bg0, 0.9f) : HexU(z.tint, 0.85f), zl);
+        if (ab.hovered)
+            ImGui::SetTooltip(z.sv.enabled ? "Active - in every war\nClick: take it out"
+                                           : "Not active - sits out\nClick: make it active");
+        if (ab.clicked) ToggleRefEnabled(ref);
+    }
+
+    if (renaming) InlineRenameField(ImVec2(tx - 4 * g_Scale, mn.y), ImVec2(nameClip, mx.y));
+
+    // submitted after the row so it wins the click
+    ImGui::SetCursorScreenPos(ImVec2(mx.x - pillW - 4 * g_Scale, mn.y + (rowH - pillH) * 0.5f));
+    BtnState pb = BareButton("##zsp", ImVec2(pillW, pillH));
+    dl->AddRectFilled(pb.mn, pb.mx, HexU(z.heavy ? Col::Warn : Col::Bg3, pb.hovered ? 0.9f : 0.6f), pillH * 0.5f);
+    const ImVec2 psz = ImGui::CalcTextSize(sp);
+    dl->AddText(ImVec2((pb.mn.x + pb.mx.x - psz.x) * 0.5f, (pb.mn.y + pb.mx.y - psz.y) * 0.5f),
+                HexU(z.heavy ? Col::Bg0 : Col::Text), sp);
+    if (ImGui::IsItemActive())
+    {
+        g_ZombieDragAcc += ImGui::GetIO().MouseDelta.x;
+        const float stepPx = 8.0f * g_Scale;
+        while (g_ZombieDragAcc >=  stepPx) { z.speed = ImMin(8, z.speed + 1); g_ZombieDragAcc -= stepPx; }
+        while (g_ZombieDragAcc <= -stepPx) { z.speed = ImMax(1, z.speed - 1); g_ZombieDragAcc += stepPx; }
+    }
+    else if (ImGui::IsItemDeactivated()) g_ZombieDragAcc = 0.0f;
+    if (pb.hovered)
+    {
+        if (z.heavy)
+            ImGui::SetTooltip("Cycles this zombie gets per turn: %d\n(x%d, doubled because it is heavy)\n\n"
+                              "Drag sideways to change", ZombieCycles(z), z.speed);
+        else
+            ImGui::SetTooltip("Cycles this zombie gets per turn: %d\n\nDrag sideways to change", z.speed);
+    }
+
+    if (clicked && !renaming)
+    {
+        const std::string warName = ZombieWarName(z);
+        HandleRowClick(ref, true);
+        g_GroupsFocus = true;
+        // zombies are warriors like any other, so the inspector follows too
+        if (S.game.ready())
+            for (int k = 0; k < S.game.numWarriors(); k++)
+                if (S.game.warriorZombie(k) && S.game.replay().warriorName[(size_t)k] == warName)
+                { S.inspectWarrior = k; S.status = "Inspecting " + warName; break; }
+    }
+    ImGui::PopID();
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(ImVec2(rowStart.x, mx.y + 2 * g_Scale));
+}
+
 // One level of the tree: its folders (each followed by what is inside it,
-// hanging off a guide line), then its groups -- with the rows deleted a moment
-// ago still showing where they were.
+// hanging off a guide line), then its groups, then its zombies.
 static void DrawFolderTree(const std::string& parent, float rowH)
 {
     AppState& S = g_App;
-    const std::vector<GhostRef> folderGhosts = GhostsOf(1, parent);
     const std::vector<int> kids = FolderChildren(parent);
-    auto ghostsAt = [&](const std::vector<GhostRef>& gs, int pos) {
-        for (const GhostRef& g : gs) if (g.row->pos == pos) DrawGhostRow(*g.row, g.alpha, g.newest, rowH);
-    };
     for (int i = 0; i < (int)kids.size(); i++)
     {
-        ghostsAt(folderGhosts, i);
         const int fi = kids[i];
         if (fi >= (int)S.folders.size()) break;
         const std::string path = S.folders[fi].path;
@@ -3478,20 +3697,22 @@ static void DrawFolderTree(const std::string& parent, float rowH)
         if (bottom > top)
             ImGui::GetWindowDrawList()->AddLine(ImVec2(guideX, top), ImVec2(guideX, bottom), HexU(Col::Line), 1.0f);
     }
-    for (const GhostRef& g : folderGhosts) if (g.row->pos >= (int)kids.size()) DrawGhostRow(*g.row, g.alpha, g.newest, rowH);
-
-    const std::vector<GhostRef> groupGhosts = GhostsOf(0, parent);
     const std::vector<int> groups = GroupsIn(parent);
-    if (!kids.empty() && !groups.empty() && parent.empty())
+    const std::vector<int> zombies = ZombiesIn(parent);
+    if (!kids.empty() && (!groups.empty() || !zombies.empty()) && parent.empty())
         ImGui::Dummy(ImVec2(0, 3 * g_Scale));     // a breath between the folders and the loose groups
     for (int i = 0; i < (int)groups.size(); i++)
     {
-        ghostsAt(groupGhosts, i);
         if (groups[i] >= (int)S.players.size()) continue;
         Ref gref; gref.player = groups[i]; gref.slot = -1;
         if (!RowOutOfSight(gref, rowH)) DrawPlayerRow(groups[i], rowH);
     }
-    for (const GhostRef& g : groupGhosts) if (g.row->pos >= (int)groups.size()) DrawGhostRow(*g.row, g.alpha, g.newest, rowH);
+    for (int zi : zombies)
+    {
+        if (zi >= (int)S.zombies.size()) continue;
+        Ref zref; zref.player = kZombiePlayer; zref.slot = zi;
+        if (!RowOutOfSight(zref, rowH)) DrawZombieRow(zi, rowH);
+    }
 }
 
 // The workspace switcher under the header's folder button.
@@ -3519,6 +3740,12 @@ static void WorkspaceMenu()
     }
     if (!HasWorkspace()) return;
     ImGui::Separator();
+    auto stepItem = [](const char* verb, const char* key, const std::vector<FileStep>& steps, WsOp::Kind kind) {
+        const std::string label = steps.empty() ? std::string(verb) : std::string(verb) + ": " + steps.back().what;
+        if (ImGui::MenuItem((label + "###" + verb).c_str(), key, false, !steps.empty())) QueueWsOp(kind);
+    };
+    stepItem("Undo", "Ctrl+Z", g_Undo, WsOp::Undo);
+    stepItem("Redo", "Ctrl+Y", g_Redo, WsOp::Redo);
     if (ImGui::MenuItem("Paste files", "Ctrl+V")) QueueWsOp(WsOp::Paste, TargetFolder());
     if (ImGui::MenuItem("Reveal in Explorer")) RevealInExplorer(WsRoot());
     if (ImGui::MenuItem("Read the folder again")) ReconcileWorkspace();
@@ -3632,27 +3859,35 @@ static void DrawWorkspacePanel(float width, float height)
 
             // the actions, as one train on the right
             struct Act { const char* id; int glyph; const char* tip; };
-            static const Act acts[3] = {
-                { "##wsnewfolder", 0, "New folder\nInside the selected folder. Drag groups onto it to file them." },
+            static const int kActs = 4;
+            static const Act acts[kActs] = {
+                { "##wsnewfolder", 0, "New folder\nInside the selected folder. Drag rows onto it to file them." },
                 { "##wsnew",       1, "New group (Ctrl+N)\nTwo survivors from the template, in the selected folder" },
+                { "##wsnewz",      3, "New zombie\nA file like a survivor's, in the selected folder" },
                 { "##wsload",      2, "Workspace\nOpen another (Ctrl+O), recent ones, reveal, close" },
             };
-            const int nActs = HasWorkspace() ? 3 : 1;
+            const int nActs = HasWorkspace() ? kActs : 1;
             float bx = origin.x + width - bs * nActs - 10 * g_Scale;
             const float by = origin.y + (headerH - bs) * 0.5f;
-            for (int i = 3 - nActs; i < 3; i++)
+            for (int i = kActs - nActs; i < kActs; i++)
             {
                 ImGui::SetCursorScreenPos(ImVec2(bx, by));
                 b = BareButton(acts[i].id, ImVec2(bs, bs));
                 dl->AddRectFilled(b.mn, b.mx, HexU(b.held ? Col::Bg4 : b.hovered ? Col::Bg3 : Col::Bg2),
-                                  6 * g_Scale, TrainCorners(i - (3 - nActs), nActs));
-                TrainJoint(dl, b.mn, b.mx, i - (3 - nActs));
+                                  6 * g_Scale, TrainCorners(i - (kActs - nActs), nActs));
+                TrainJoint(dl, b.mn, b.mx, i - (kActs - nActs));
                 const ImVec2 c((b.mn.x + b.mx.x) * 0.5f, (b.mn.y + b.mx.y) * 0.5f);
                 const ImU32 ink = HexU(b.hovered ? Col::Text : Col::TextDim);
                 switch (acts[i].glyph)
                 {
                     case 0: DrawGlyphFolderPlus(dl, c, 5 * g_Scale, ink); break;
                     case 1: DrawGlyphPlus(dl, c, 5 * g_Scale, ink);       break;
+                    case 3:
+                    {
+                        const ImVec2 zs = ImGui::CalcTextSize("Z");
+                        dl->AddText(ImVec2(c.x - zs.x * 0.5f, c.y - zs.y * 0.5f), ink, "Z");
+                        break;
+                    }
                     default: DrawGlyphFolder(dl, c, 5 * g_Scale, ink);    break;
                 }
                 if (b.hovered) ImGui::SetTooltip("%s", acts[i].tip);
@@ -3662,6 +3897,7 @@ static void DrawWorkspacePanel(float width, float height)
                     {
                         case 0: QueueWsOp(WsOp::NewFolder, TargetFolder()); break;
                         case 1: QueueWsOp(WsOp::NewGroup, TargetFolder()); break;
+                        case 2: QueueWsOp(WsOp::NewZombie, TargetFolder()); break;
                         default: ImGui::OpenPopup("##wsmenu"); break;
                     }
                 }
@@ -3700,7 +3936,7 @@ static void DrawWorkspacePanel(float width, float height)
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8 * g_Scale, 8 * g_Scale));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     // A borderless child drops WindowPadding unless it is asked to keep it, so
-    // without this the group and zombie rows sat flush against the edges.
+    // without this the rows sat flush against the edges.
     ImGui::BeginChild("##wslist", ImVec2(width, height - headerH),
                       ImGuiChildFlags_AlwaysUseWindowPadding);
 
@@ -3722,15 +3958,14 @@ static void DrawWorkspacePanel(float width, float height)
         ImGui::PopStyleColor();
         if (ImGui::SmallButton("Sort them in")) QueueWsOp(WsOp::SortLoose);
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(".asm into assembly, machine code into survivors (zom* into zombies)");
+            ImGui::SetTooltip(".asm into assembly, machine code into survivors");
         ImGui::Dummy(ImVec2(0, 4 * g_Scale));
     }
 
     const float rowH = 30.0f * g_Scale;
     if (S.groupsCollapsed)
     {
-        // one line per group, its two survivors side by side; the zombies
-        // follow under a rule of their own
+        // one line per group, its two survivors side by side, and one per zombie
         const float sz = kCollapsedChip * g_Scale, gap = 4.0f * g_Scale;
         const ImVec2 base = ImGui::GetCursorScreenPos();
         float y = 0.0f;
@@ -3756,6 +3991,16 @@ static void DrawWorkspacePanel(float width, float height)
                 y += sz * 0.8f + gap;
                 continue;
             }
+            if (IsZombieRef(r))
+            {
+                if (ImGui::IsRectVisible(ImVec2(base.x, base.y + y), ImVec2(base.x + sz, base.y + y + sz)))
+                {
+                    ImGui::SetCursorScreenPos(ImVec2(base.x, base.y + y));
+                    ZombieChip(r.slot, sz);
+                }
+                y += sz + gap;
+                continue;
+            }
             if (r.slot != -1) continue;
             // chips out of sight are only counted, not drawn
             if (ImGui::IsRectVisible(ImVec2(base.x, base.y + y), ImVec2(base.x + sz * 2 + gap, base.y + y + sz)) ||
@@ -3771,25 +4016,12 @@ static void DrawWorkspacePanel(float width, float height)
             }
             y += sz + gap;
         }
-        if (!S.zombies.empty())
-        {
-            const float lineY = base.y + y + gap;
-            ImGui::GetWindowDrawList()->AddLine(ImVec2(base.x, lineY), ImVec2(base.x + sz * 2 + gap, lineY), HexU(Col::Line));
-            y += gap * 3;
-            for (int zi = 0; zi < (int)S.zombies.size(); zi++)
-            {
-                ImGui::SetCursorScreenPos(ImVec2(base.x, base.y + y));
-                ZombieChip(zi, sz);
-                y += sz + gap;
-            }
-        }
         ImGui::SetCursorScreenPos(ImVec2(base.x, base.y + y));
         ImGui::Dummy(ImVec2(0.0f, 0.0f));
     }
     else
     {
-        if (S.players.empty() && S.folders.empty() && GhostsOf(0, std::string()).empty() &&
-            GhostsOf(1, std::string()).empty())
+        if (S.players.empty() && S.folders.empty() && S.zombies.empty())
         {
             ImGui::PushStyleColor(ImGuiCol_Text, Hex(Col::TextDim));
             ImGui::TextWrapped("No groups yet. Make one with the + above (Ctrl+N), paste warrior files "
@@ -3800,7 +4032,6 @@ static void DrawWorkspacePanel(float width, float height)
         }
         DrawFolderTree(std::string(), rowH);
         ImGui::Dummy(ImVec2(0.0f, 0.0f));   // close the manual cursor placement
-        DrawZombieSection();
     }
 
     // Anywhere else in the list is the top level: dropped there, groups and
@@ -3815,22 +4046,31 @@ static void DrawWorkspacePanel(float width, float height)
                 QueueMove(ItemsForAction(*(const Ref*)pay->Data), std::string());
             ImGui::EndDragDropTarget();
         }
-        // and files dropped there land at the top (the rows and the zombie
-        // section added their own zones first; the first match wins)
-        AddDropZone(all.Min, all.Max, std::string(), false);
+        // and files dropped there land at the top (the rows added their own
+        // zones first; the first match wins)
+        AddDropZone(all.Min, all.Max, std::string());
+#ifdef CWEST_TEST_HOOKS
+        g_TestList = ImVec4(all.Min.x, all.Min.y, all.Max.x, all.Max.y);
+#endif
         // a right-click on empty space: what can be made here
         const bool emptyHere = ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(all.Min, all.Max) &&
                                !ImGui::IsAnyItemHovered();
         if (emptyHere && ImGui::IsMouseReleased(ImGuiMouseButton_Right))
             ImGui::OpenPopup("##wsempty");
         if (emptyHere && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift)
+        {
             S.selection.clear();
+            S.anchor = Ref();                // new and pasted things go to the top now
+            g_LastFolder.clear();
+        }
         if (ImGui::BeginPopup("##wsempty"))
         {
             if (ImGui::MenuItem("New group", "Ctrl+N")) QueueWsOp(WsOp::NewGroup);
             if (ImGui::MenuItem("New folder")) QueueWsOp(WsOp::NewFolder);
             if (ImGui::MenuItem("New zombie")) QueueWsOp(WsOp::NewZombie);
             ImGui::Separator();
+            if (ImGui::MenuItem("Undo", "Ctrl+Z", false, !g_Undo.empty())) QueueWsOp(WsOp::Undo);
+            if (ImGui::MenuItem("Redo", "Ctrl+Y", false, !g_Redo.empty())) QueueWsOp(WsOp::Redo);
             if (ImGui::MenuItem("Paste files", "Ctrl+V")) QueueWsOp(WsOp::Paste);
             if (ImGui::MenuItem("Select all", "Ctrl+A")) SelectAllRows();
             ImGui::EndPopup();
@@ -4111,7 +4351,7 @@ static ImU32 WarriorColorSlow(int wi)
     {
         const std::string& nm = g_App.game.replay().warriorName[(size_t)wi];
         for (const Zombie& z : g_App.zombies)
-            if (z.name == nm) return ImGui::ColorConvertFloat4ToU32(Hex(z.tint, 1.0f));
+            if (z.name == nm || ZombieWarName(z) == nm) return ImGui::ColorConvertFloat4ToU32(Hex(z.tint, 1.0f));
         return ImGui::ColorConvertFloat4ToU32(Hex(Col::Warn, 1.0f));
     }
 
@@ -4362,37 +4602,276 @@ static void EditFieldSweep()
 }
 
 // ---------------------------------------------------------------------------
-// Pointer rings -- shared by the arena, the stack, the shared page and the code
+// The lookup table -- shared by the inspector, the arena, the stack, the shared
+// page and the code
 //
-// The segment:register pairs that can be marked, in the order the options list
-// them. Bit i of AppState::hlMask turns pair i on, in every panel at once.
+// Expressions of your own, worked out for the inspected survivor as the war
+// plays. In brackets one is a pointer -- [BX+SI], [ES:DI], [BP-2] -- and the
+// byte it points at is ringed in every panel, tagged with the expression. Any
+// other is a number: AX*2, CX-1, word [BX]+4.
 // ---------------------------------------------------------------------------
-struct PointerPair { const char* name; int seg; int reg; };
-static const PointerPair kPointerPairs[] = {
-    { "CS:IP", cw::PR_CS, cw::PR_IP },
-    { "DS:AX", cw::PR_DS, cw::PR_AX }, { "DS:BX", cw::PR_DS, cw::PR_BX },
-    { "DS:CX", cw::PR_DS, cw::PR_CX }, { "DS:DX", cw::PR_DS, cw::PR_DX },
-    { "DS:SI", cw::PR_DS, cw::PR_SI }, { "DS:DI", cw::PR_DS, cw::PR_DI },
-    { "ES:SI", cw::PR_ES, cw::PR_SI }, { "ES:DI", cw::PR_ES, cw::PR_DI },
-    { "SS:BP", cw::PR_SS, cw::PR_BP }, { "SS:SP", cw::PR_SS, cw::PR_SP },
+struct LookValue
+{
+    bool     ok = false;
+    bool     pointer = false;
+    bool     isIp = false;        // CS:IP itself, which has a marker of its own
+    int      size = 2;            // what is read there: 1 byte, 2 word
+    cw::u16  seg = 0, off = 0;
+    cw::s32  lin = 0;
+    long long num = 0;            // the number, or what the pointer points at
+    std::string why;              // when it is not ok
 };
-static const int kPointerPairCount = (int)(sizeof(kPointerPairs) / sizeof(kPointerPairs[0]));
 
-// One enabled pair of a warrior, as the linear address it points at. CS:IP is
+struct LookParser
+{
+    const std::string s;          // upper case
+    size_t i = 0;
+    cw::CpuState st;
+    cw::GuiSession& g;
+    const std::vector<cw::AsmSymbol>* equs;
+    std::string why;
+    bool usedBp = false, usedIp = false, usedOther = false;
+    int  depth = 0;
+
+    LookParser(const std::string& text, const cw::CpuState& cpu, cw::GuiSession& gs, const std::vector<cw::AsmSymbol>* e)
+        : s(text), st(cpu), g(gs), equs(e) {}
+
+    void ws() { while (i < s.size() && isspace((unsigned char)s[i])) i++; }
+    bool eat(const char* t)
+    {
+        ws();
+        const size_t n = strlen(t);
+        if (s.compare(i, n, t) != 0) return false;
+        i += n;
+        return true;
+    }
+    bool word(const char* t)                 // a keyword, not the start of a longer name
+    {
+        ws();
+        const size_t n = strlen(t);
+        if (s.compare(i, n, t) != 0 || (i + n < s.size() && (isalnum((unsigned char)s[i + n]) || s[i + n] == '_'))) return false;
+        i += n;
+        return true;
+    }
+    long long fail(const std::string& w) { if (why.empty()) why = w; i = s.size(); return 0; }
+
+    static int segReg(const std::string& n)
+    {
+        return n == "DS" ? cw::PR_DS : n == "ES" ? cw::PR_ES : n == "SS" ? cw::PR_SS : n == "CS" ? cw::PR_CS : -1;
+    }
+
+    // ES: in front of what follows, or -1
+    int override()
+    {
+        ws();
+        if (i + 2 > s.size()) return -1;
+        const int r = segReg(s.substr(i, 2));
+        size_t j = i + 2;
+        while (j < s.size() && isspace((unsigned char)s[j])) j++;
+        if (r < 0 || j >= s.size() || s[j] != ':') return -1;
+        i = j + 1;
+        return r;
+    }
+
+    // What stands between [ and ] (the [ is already eaten)
+    void address(int seg, LookValue& v, bool closed = true)
+    {
+        const bool bp = usedBp, ip = usedIp, other = usedOther;
+        usedBp = usedIp = usedOther = false;
+        const int in = override();
+        if (in >= 0) seg = in;
+        const long long off = bitOr();
+        if (closed && !eat("]")) { fail("missing ]"); return; }
+        // the segment the CPU would use: SS with BP (or SP), otherwise DS
+        if (seg < 0) seg = usedIp && !usedOther && !usedBp ? cw::PR_CS : usedBp ? cw::PR_SS : cw::PR_DS;
+        v.isIp = seg == cw::PR_CS && usedIp && !usedOther && !usedBp && (cw::u16)off == (cw::u16)st.ip;
+        v.pointer = true;
+        v.seg = (cw::u16)*st.slot(seg);
+        v.off = (cw::u16)off;
+        v.lin = cw::RMAddr((cw::s16)v.seg, (cw::s16)v.off).linear;
+        const int lo = g.player().readByte(v.lin);
+        const int hi = g.player().readByte(cw::RMAddr((cw::s16)v.seg, (cw::s16)(v.off + 1)).linear);
+        v.num = v.size == 1 ? (lo & 0xFF) : ((lo & 0xFF) | ((hi & 0xFF) << 8));
+        usedBp = bp; usedIp = ip; usedOther = other;
+    }
+
+    long long primary()
+    {
+        ws();
+        if (i >= s.size()) return fail("something is missing at the end");
+        if (depth > 60) return fail("too many brackets");
+        if (eat("(")) { depth++; const long long v = bitOr(); depth--; if (!eat(")")) return fail("missing )"); return v; }
+        LookValue m;
+        if (word("BYTE")) m.size = 1; else word("WORD");
+        const int seg = override();
+        if (eat("[")) { depth++; address(seg, m); depth--; return m.num; }
+        if (seg >= 0 || m.size == 1) return fail("expected [ here");
+        if (s[i] == '\'' && i + 2 < s.size() && s[i + 2] == '\'') { const int c = (unsigned char)s[i + 1]; i += 3; return c; }
+
+        size_t j = i;
+        while (j < s.size() && (isalnum((unsigned char)s[j]) || s[j] == '_' || s[j] == '.' || s[j] == '$')) j++;
+        const std::string t = s.substr(i, j - i);
+        if (t.empty()) return fail(std::string("can't read ") + s[i]);
+        i = j;
+        if (isdigit((unsigned char)t[0]) || t[0] == '$')
+        {
+            std::string d = t;
+            int base = 10;
+            if (d.size() > 2 && d[0] == '0' && d[1] == 'X') { base = 16; d = d.substr(2); }
+            else if (d[0] == '$')                           { base = 16; d = d.substr(1); }
+            else if (d.back() == 'H')                       { base = 16; d.pop_back(); }
+            else if (d.size() > 1 && d.back() == 'B' && d.find_first_not_of("01") == d.size() - 1) { base = 2; d.pop_back(); }
+            char* end = NULL;
+            const long long v = d.size() > 15 ? 0 : strtoll(d.c_str(), &end, base);
+            if (d.empty() || !end || *end) return fail(t + " isn't a number (hex is 1Fh or 0x1F)");
+            return v;
+        }
+        static const struct { const char* n; int r; } k16[] = {
+            { "AX", cw::PR_AX }, { "BX", cw::PR_BX }, { "CX", cw::PR_CX }, { "DX", cw::PR_DX },
+            { "SI", cw::PR_SI }, { "DI", cw::PR_DI }, { "BP", cw::PR_BP }, { "SP", cw::PR_SP },
+            { "DS", cw::PR_DS }, { "ES", cw::PR_ES }, { "SS", cw::PR_SS }, { "CS", cw::PR_CS },
+            { "IP", cw::PR_IP }, { "FLAGS", cw::PR_FLAGS }, { "NRG", cw::PR_NRG }, { "ENERGY", cw::PR_NRG } };
+        for (const auto& r : k16)
+            if (t == r.n)
+            {
+                if (r.r == cw::PR_BP || r.r == cw::PR_SP) usedBp = true;
+                else if (r.r == cw::PR_IP) usedIp = true;
+                else usedOther = true;
+                return (long long)(cw::u16)*st.slot(r.r);
+            }
+        static const char* k8[] = { "AL", "CL", "DL", "BL", "AH", "CH", "DH", "BH" };
+        static const int   of[] = { cw::PR_AX, cw::PR_CX, cw::PR_DX, cw::PR_BX };
+        for (int r = 0; r < 8; r++)
+            if (t == k8[r]) { usedOther = true; return ((cw::u16)*st.slot(of[r & 3]) >> (r >= 4 ? 8 : 0)) & 0xFF; }
+        if (equs)
+            for (const cw::AsmSymbol& e : *equs) if (e.resolved && e.name == t) return e.value;
+        return fail(t + " isn't a register, a number or a constant of this survivor");
+    }
+    long long unary()
+    {
+        if (depth > 60) return fail("too many signs");
+        if (eat("-")) { depth++; const long long v = -unary(); depth--; return v; }
+        if (eat("+")) { depth++; const long long v = unary(); depth--; return v; }
+        if (eat("~")) { depth++; const long long v = ~unary(); depth--; return v; }
+        return primary();
+    }
+    long long product()
+    {
+        long long v = unary();
+        for (;;)
+        {
+            const bool mul = eat("*"), div = !mul && eat("/"), mod = !mul && !div && eat("%");
+            if (!mul && !div && !mod) return v;
+            const long long r = unary();
+            if (mul) v = (long long)((unsigned long long)v * (unsigned long long)r);
+            else if (r == 0) return fail("divided by zero");
+            else if (r == -1) v = div ? (long long)(0ull - (unsigned long long)v) : 0;
+            else v = div ? v / r : v % r;
+        }
+    }
+    long long sum()
+    {
+        long long v = product();
+        for (;;)
+        {
+            if (eat("+")) v = (long long)((unsigned long long)v + (unsigned long long)product());
+            else if (eat("-")) v = (long long)((unsigned long long)v - (unsigned long long)product());
+            else return v;
+        }
+    }
+    long long shift()
+    {
+        long long v = sum();
+        for (;;)
+        {
+            const bool l = eat("<<");
+            if (!l && !eat(">>")) return v;
+            const long long n = sum();
+            v = (n < 0 || n > 63) ? 0 : l ? (long long)((unsigned long long)v << n) : (long long)((unsigned long long)v >> n);
+        }
+    }
+    long long bitAnd() { long long v = shift(); while (eat("&")) v &= shift(); return v; }
+    long long bitXor() { long long v = bitAnd(); while (eat("^")) v ^= bitAnd(); return v; }
+    long long bitOr()  { long long v = bitXor(); while (eat("|")) v |= bitXor(); return v; }
+};
+
+// One expression, for one warrior as it stands now.
+static LookValue LookUp(const char* text, cw::GuiSession& g, int wi, const std::vector<cw::AsmSymbol>* equs)
+{
+    LookValue v;
+    std::string s = text;
+    for (char& c : s) c = (char)toupper((unsigned char)c);
+    LookParser p(s, g.player().cpu(wi), g, equs);
+    // a pointer is the whole of it in brackets, with a size or a segment in front if you like
+    if (p.word("BYTE")) v.size = 1; else p.word("WORD");
+    const int seg = p.override();
+    if (p.eat("["))
+    {
+        p.address(seg, v);
+        p.ws();
+        if (p.why.empty() && p.i == s.size()) { v.ok = true; return v; }
+    }
+    else if (seg >= 0)
+    {
+        p.address(seg, v, false);            // ES:DI, written without them
+        p.ws();
+        if (p.why.empty() && p.i == s.size()) { v.ok = true; return v; }
+    }
+    if (!p.why.empty()) { v.pointer = false; v.why = p.why; return v; }
+    v = LookValue();
+    LookParser n(s, g.player().cpu(wi), g, equs);
+    v.num = n.bitOr();
+    n.ws();
+    if (n.why.empty() && n.i != s.size()) n.why = "can't read from \"" + s.substr(n.i) + "\"";
+    v.ok = n.why.empty();
+    v.why = n.why;
+    return v;
+}
+
+// Whether an expression reads as a pointer: all of it in brackets, or SEG:OFF.
+static bool LookIsPointerText(const char* t)
+{
+    std::string s = t;
+    while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
+    const size_t open = s.find('['), close = s.find(']');
+    if (open == std::string::npos) return s.find(':') != std::string::npos;
+    // nothing but a size or a segment in front, nothing after
+    return (close == std::string::npos || close + 1 == s.size()) && s.find_first_of("+-*/%&|^(<>~0123456789") >= open;
+}
+static bool AnyLookPointer()
+{
+    for (int i = 0; i < g_App.lookN; i++) if (LookIsPointerText(g_App.look[i])) return true;
+    return false;
+}
+
+static Ref RefOfWarrior(cw::GuiSession& g, int wi);
+
+// The whole table for one warrior, worked out once per frame and warrior.
+static const std::vector<LookValue>& LookValues(cw::GuiSession& g, int wi)
+{
+    static std::map<int, std::vector<LookValue>> all;
+    static int frame = -1;
+    if (frame != g_FrameNo) { all.clear(); frame = g_FrameNo; }
+    auto it = all.find(wi);
+    if (it != all.end() && (int)it->second.size() == g_App.lookN) return it->second;
+    std::vector<LookValue>& out = all[wi];
+    out.clear();
+    const Survivor* sv = g_App.lookN ? SurvivorAt(RefOfWarrior(g, wi)) : NULL;
+    for (int i = 0; i < g_App.lookN; i++) out.push_back(LookUp(g_App.look[i], g, wi, sv ? &sv->asmEqus : NULL));
+    return out;
+}
+
+// The pointers of the table, as the linear addresses they point at. CS:IP is
 // left out where IP already has a marker of its own (the arena, the code).
 struct PtrHit { cw::s32 lin; const char* name; };
-static std::vector<PtrHit> PointerHits(const cw::CpuState& st, bool withIp)
+static std::vector<PtrHit> PointerHits(cw::GuiSession& g, int wi, bool withIp)
 {
     std::vector<PtrHit> out;
-    if (!g_App.hlMask) return out;
-    cw::CpuState s = st;
-    for (int i = 0; i < kPointerPairCount; i++)
-    {
-        if (!(g_App.hlMask & (1u << i))) continue;
-        if (i == 0 && !withIp) continue;
-        const PointerPair& pp = kPointerPairs[i];
-        out.push_back({ cw::RMAddr(*s.slot(pp.seg), *s.slot(pp.reg)).linear, pp.name });
-    }
+    if (!g_App.lookN || wi < 0 || wi >= g.numWarriors()) return out;
+    const std::vector<LookValue>& v = LookValues(g, wi);
+    for (int i = 0; i < g_App.lookN && i < (int)v.size(); i++)
+        if (v[(size_t)i].ok && v[(size_t)i].pointer && (withIp || !v[(size_t)i].isIp))
+            out.push_back({ v[(size_t)i].lin, g_App.look[i] });
     return out;
 }
 
@@ -4461,12 +4940,15 @@ static float PointerListTag(const char* panel, const char* name, const ImVec2& i
 // than on top of it and cell 0,0 can always be scrolled clear of them.
 static float ArenaRulerW() { return ImGui::CalcTextSize("00").x + 12 * g_Scale; }
 static float ArenaRulerH() { return ImGui::GetTextLineHeight() + 5 * g_Scale; }
-// Wide enough for a pointer tag such as "DS:BX" in the left strip.
+// Wide enough for the pointers' tags in the left strip.
 static float ArenaTagW()
 {
-    if (!g_App.hlMask) return 0.0f;
+    if (!AnyLookPointer()) return 0.0f;
     ImGui::PushFont(NULL, ImGui::GetFontSize() * 0.8f);
-    const float w = ImGui::CalcTextSize("SS:SP").x + 12 * g_Scale;
+    float w = 0.0f;
+    for (int i = 0; i < g_App.lookN; i++)
+        if (LookIsPointerText(g_App.look[i])) w = ImMax(w, ImGui::CalcTextSize(g_App.look[i]).x);
+    w = ImMin(w, 110.0f * g_Scale) + 12 * g_Scale;
     ImGui::PopFont();
     return w;
 }
@@ -4535,27 +5017,24 @@ static float ArenaLineFade(float cell)         // 0 transparent .. 1 solid
     return t * t * (3.0f - 2.0f * t);          // smoothstep
 }
 
-// Where the inspected warrior's chosen pointers land this frame: arena offset
-// and the pair's name. Filled by ArenaPointerRings, read by ArenaPointerTags.
+// Where the lookup table's pointers land this frame: arena offset and the
+// expression. Filled by ArenaPointerRings, read by ArenaPointerTags.
 struct PointerMark { int off; const char* name; };
 static std::vector<PointerMark> g_PointerMarks;
 
-// Rings the cells the inspected warrior's chosen pointers land on. Each pair
-// is worked out through its own segment, so one whose segment has been thrown
-// out of the arena simply has no cell. Nothing is written on the cells: the
-// pair's name goes in the offset strips beside the arena (ArenaPointerTags).
+// Rings the cells the lookup table's pointers land on. Each is worked out
+// through its own segment, so one whose segment has been thrown out of the
+// arena simply has no cell. Nothing is written on the cells: the expression goes in the offset strips beside the arena (ArenaPointerTags).
 static void ArenaPointerRings(cw::GuiSession& g, const ImVec2& p0, float cell, int N,
                               int x0, int y0, int x1, int y1)
 {
     const AppState& S = g_App;
     g_PointerMarks.clear();
-    if (!S.hlMask) return;
+    if (!S.lookN) return;
 
     int wi = S.inspectWarrior;
     if (wi < 0 || wi >= g.numWarriors()) wi = g.player().actingWarrior();
     if (wi < 0 || wi >= g.numWarriors()) return;
-
-    cw::CpuState st = g.player().cpu(wi);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float thick    = ImClamp(cell * 0.13f, 1.6f, 3.0f);
@@ -4567,7 +5046,7 @@ static void ArenaPointerRings(cw::GuiSession& g, const ImVec2& p0, float cell, i
 
     std::vector<int> ringed;
     // CS:IP is left out here: IP already has its ring of its own
-    for (const PtrHit& h : PointerHits(st, false))
+    for (const PtrHit& h : PointerHits(g, wi, false))
     {
         const cw::s32 lin = h.lin - cw::SNAP_LO;
         if (lin < 0 || lin >= N * N) continue;
@@ -4971,8 +5450,8 @@ static void DrawArenaGrid(cw::GuiSession& g)
     // position it had just asked for and repeated notches drifted off the
     // cursor. Panning here is immediate and exact.
     // The offset strips are also where pointer tags go, so they come back
-    // whenever a pointer pair is being shown.
-    const bool  showRulers = g_App.arenaRulers || g_App.hlMask != 0;
+    // whenever the lookup table has a pointer.
+    const bool  showRulers = g_App.arenaRulers || AnyLookPointer();
     const float lw = showRulers ? ImMax(ArenaRulerW(), ArenaTagW()) : 0.0f;
     const float lh = showRulers ? ArenaRulerH() : 0.0f;
 
@@ -5702,7 +6181,6 @@ static std::string SettingsPath()
     B(asmUpperCase)       B(showAsmGutter)     B(dblClickDisasm)               \
     B(followSS)           B(followES)          B(followCS)                     \
     B(arenaInsnBands)     I(arenaInsnWho)      I(arenaInsnReach)               \
-    U(hlMask)                                                                  \
     B(breakStartsWith)    B(breakOnTimeline)                                   \
     B(folderAssemble)     B(folderDisassemble)                                 \
     I(themeIndex)         I(folderSortMode)    I(zombieSpeed)   I(maxRounds)   \
@@ -5738,6 +6216,8 @@ static void SaveSettings()
 #undef WF
 #undef WU
 #undef WS
+    for (int i = 0; i < S.lookN; i++) f << "look" << i << "=" << S.look[i] << "\n";
+    f << "lookN=" << S.lookN << "\n";
     f << "lastFolder=" << S.lastFolder << "\n";
     for (size_t i = 0; i < S.recentWorkspaces.size() && i < 8; i++)
         f << "recent" << i << "=" << S.recentWorkspaces[i] << "\n";
@@ -5754,6 +6234,8 @@ static void LoadSettings()
     bool havePal[kPalCount] = {};
     // the arena's own colour settings from before they joined the palette
     bool legBgCustom = false, legGridCustom = false;
+    unsigned legPairs = 0;          // the segment:register pairs, from before the lookup table
+    bool haveLook = false;
     unsigned legBg = 0, legGrid = 0x4C8DFF;
     while (std::getline(f, line))
     {
@@ -5776,6 +6258,13 @@ static void LoadSettings()
 #undef RF
 #undef RU
 #undef RS
+        if (k == "hlMask") { legPairs = (unsigned)strtoul(v.c_str(), NULL, 10); continue; }
+        if (k == "lookN")  { haveLook = true; continue; }
+        if (k.compare(0, 4, "look") == 0 && k.size() > 4 && isdigit((unsigned char)k[4]))
+        {
+            if (!v.empty() && S.lookN < kLookMax) snprintf(S.look[S.lookN++], sizeof(S.look[0]), "%s", v.c_str());
+            continue;
+        }
         // opened once the app is up, not here: until then there is no workspace
         if (k == "lastFolder") { g_StartWorkspace = v; continue; }
         if (k.compare(0, 6, "recent") == 0) { if (!v.empty()) S.recentWorkspaces.push_back(v); continue; }
@@ -5784,6 +6273,14 @@ static void LoadSettings()
             const int i = atoi(k.c_str() + 3);
             if (i >= 0 && i < kPalCount) { *PalSlot(i) = (unsigned)strtoul(v.c_str(), NULL, 10); havePal[i] = true; }
         }
+    }
+
+    // the pairs that were picked before 1.01 become rows of the table
+    if (!haveLook && legPairs)
+    {
+        static const char* kPairs[] = { "CS:IP", "DS:AX", "DS:BX", "DS:CX", "DS:DX", "DS:SI", "DS:DI", "ES:SI", "ES:DI", "SS:BP", "SS:SP" };
+        for (int i = 0; i < 11; i++)
+            if ((legPairs & (1u << i)) && S.lookN < kLookMax) snprintf(S.look[S.lookN++], sizeof(S.look[0]), "[%s]", kPairs[i]);
     }
 
     // GPU alone is gone, and the busy lane only stays chosen while it is allowed.
@@ -5828,7 +6325,7 @@ static void LoadSettings()
 static std::vector<std::string> FontDirs();
 static std::vector<std::string> ListFontFiles();
 static std::string FontDisplayName(const std::string& file);
-#include "gui/gui_options.inl"   // options window, folder flow, zombie section
+#include "gui/gui_options.inl"   // options window
 
 static void HandleShortcuts()
 {
@@ -5841,18 +6338,28 @@ static void HandleShortcuts()
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Comma))          g_App.showOptions = !g_App.showOptions;
 
     // The list keys -- never while a text field or the source editor has the
-    // keyboard, and (but for Delete and Paste) only when the groups bar had the
-    // last click.
+    // keyboard; Ctrl+A and F2 only when the groups bar had the last click.
     const bool listKeys = !io.WantTextInput && HasWorkspace();
     if (listKeys && !g_App.selection.empty() && ImGui::IsKeyPressed(ImGuiKey_Delete, false))
         DeleteSelection();
     if (listKeys && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_V))
         QueueWsOp(WsOp::Paste, TargetFolder());
+    if (listKeys && !g_App.selection.empty())
+    {
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C)) CopySelectionToClipboard();
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_X)) CutSelectionToClipboard();
+    }
+    // Ctrl+Z / Ctrl+Y are the files' unless the source has re-reads of its own to
+    // walk through (below)
+    if (listKeys && (g_GroupsFocus || (g_ReframeUndo.empty() && g_ReframeRedo.empty())))
+    {
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z)) QueueWsOp(WsOp::Undo);
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y) ||
+            ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z)) QueueWsOp(WsOp::Redo);
+    }
     if (listKeys && g_GroupsFocus)
     {
         if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_A)) SelectAllRows();
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C)) CopySelectionToClipboard();
-        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z) && !g_Trash.empty()) QueueWsOp(WsOp::Undo);
         if (ImGui::IsKeyPressed(ImGuiKey_F2, false) && !g_App.selection.empty())
         {
             Ref r = g_App.anchor.Valid() && IsSelected(g_App.anchor) ? g_App.anchor : g_App.selection.back();
@@ -6149,12 +6656,15 @@ static void TickSimulation(float dt)
         }
     }
 
-    if (S.game.ready() || S.game.precomputing())
-        S.status = S.game.status();
+    // the war's own line, when it has something new to say -- not every frame, or
+    // nothing else could ever be read there once a war is loaded
+    static std::string lastSaid;
+    if ((S.game.ready() || S.game.precomputing()) && S.game.status() != lastSaid)
+        S.status = lastSaid = S.game.status();
 }
 
 // Files dropped on the window are copied into the workspace -- into the folder
-// (or the zombie list) under the mouse, or the selected folder. With no
+// under the mouse, or the selected folder. With no
 // workspace open, a dropped folder becomes the workspace.
 static void OnDropFiles(GLFWwindow*, int count, const char** paths)
 {
@@ -6179,7 +6689,6 @@ static void OnDropFiles(GLFWwindow*, int count, const char** paths)
         if (at.x >= z.mn.x && at.y >= z.mn.y && at.x < z.mx.x && at.y < z.mx.y)
         {
             op.folder = z.folder;
-            op.zombies = z.zombies;
             break;
         }
     QueueWsOp(op);
@@ -6333,6 +6842,15 @@ int main(int argc, char** argv)
         }
     }
 
+#ifdef CWEST_TEST_HOOKS
+    // a scripted run stays out of the way: off the screen, no focus, no taskbar button
+    if (FileExists(ExeDir() + "script.txt"))
+    {
+        glfwSetWindowAttrib(window, GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+        SetWindowLongPtrA(g_Hwnd, GWL_EXSTYLE, GetWindowLongPtrA(g_Hwnd, GWL_EXSTYLE) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+        SetWindowPos(g_Hwnd, NULL, -8000, 100, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+#endif
     glfwShowWindow(window);
 
     // WM_NCCALCSIZE grew the client area without changing the window rect, so no
@@ -6478,7 +6996,7 @@ int main(int argc, char** argv)
 #endif
         }
         // anything else comes into the workspace as if dropped on it
-        if (!a.empty() && HasWorkspace()) ImportIntoWorkspace(a, std::string(), false);
+        if (!a.empty() && HasWorkspace()) ImportIntoWorkspace(a, std::string());
     }
     if (joinAtStart)
     {
@@ -6687,6 +7205,9 @@ static void AppFrame()
         const double perfT0 = glfwGetTime();
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
+#ifdef CWEST_TEST_HOOKS
+        TestDriveTick();
+#endif
         ImGui::NewFrame();
 
         g_NoDragBuild.clear();

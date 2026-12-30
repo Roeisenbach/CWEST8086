@@ -35,10 +35,29 @@ Requirements
 
 Workspace
 ---------
-  Everything lives in a workspace: a folder you pick (Ctrl+O), with assembly\,
-  survivors\ and zombies\ inside it, and folders of groups as directories in
-  both. Pick an empty folder to start a new one. The last workspace reopens on
+  Everything lives in a workspace: a folder you pick (Ctrl+O), with assembly\
+  and survivors\ inside it, and folders of groups as directories in both. A
+  zombie is a file like a survivor's, in the same folders: one whose name starts
+  with "zom", or one you made a zombie in the app. A zombies\ folder from an
+  older workspace is still read. Pick an empty folder to start a new one. The last workspace reopens on
   the next start. Files added to it from outside show up on their own.
+  Ctrl+X, Ctrl+C and Ctrl+V move and copy rows between folders (and to and from
+  Explorer), and Ctrl+Z / Ctrl+Y undo and redo whatever was done to the files:
+  deleting, moving, renaming, making, pasting. What was copied can be pasted even
+  after the original is deleted.
+
+Assembler
+---------
+  Source is NASM-style: DB DW DD DQ (strings too), RESB/W/D, TIMES, ALIGN, EQU,
+  ORG, $ and $$, local labels (.loop), expressions with + - * / % << >> & | ^ ~,
+  and the preprocessor's %define, %assign, %macro, %rep, %if / %ifdef / %else.
+  BITS 16, SECTION, GLOBAL and the like are accepted and do nothing.
+
+Lookup table
+------------
+  Under the registers in Debug (and in Options > Debugger), type expressions to
+  watch. One in brackets, like [BX+SI] or [ES:DI], is a pointer and is ringed in
+  the arena, stack, shared page and code; anything else, like AX*2, is a number.
 
 int 0x89 and the smart check
 ----------------------------
@@ -57,10 +76,11 @@ Playing a tournament together over the internet
   Server mode needs cloudflared.exe next to CWEST8086.exe -- Cloudflare's free
   tunnel program, no account needed (if it is missing, the Competition panel
   says where to get it: download cloudflared-windows-amd64.exe and rename it).
-  Press Listen: the panel shows an https://....trycloudflare.com address. The
+  Press Listen (or just Run): once Cloudflare has published it, the panel shows an https://....trycloudflare.com address. The
   others pick Join, paste it and press Connect -- from anywhere, campus Wi-Fi
   included, with no router or firewall setup. The address is new every time
-  you start listening.
+  you start listening. Publishing it usually takes seconds, but when Cloudflare is
+  busy it can take 15 minutes or more -- leave it listening until it shows.
   Who may join: anyone (the default), whoever types your password (every
   message is then sealed with it, so the tunnel cannot read the tournament),
   or whoever you accept by hand ("ask me").

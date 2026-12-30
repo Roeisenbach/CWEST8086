@@ -73,6 +73,12 @@ std::string wsServerPing();
 // *.trycloudflare.com name) rather than straight to host:port.
 bool        netIsWebAddress(const std::string& address);
 
+// Whether the world can look `host` up yet: 1 = yes, 0 = no such name so far,
+// -1 = could not ask. Asks Cloudflare's DNS over HTTPS rather than this
+// machine's resolver, which would remember a "no". Blocks for some seconds at
+// worst -- not for the UI thread.
+int         netNamePublished(const std::string& host);
+
 // A connection to a host, dialled and read on threads of its own so the
 // caller only ever polls. Keeps redialling for `retryFor` seconds while the
 // host is not there yet. close() never waits: a dial stuck in a slow lookup

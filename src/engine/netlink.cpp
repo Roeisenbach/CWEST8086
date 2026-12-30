@@ -390,7 +390,7 @@ static std::string winhttpWhy(DWORD e, const std::string& host)
 {
     switch (e)
     {
-    case 12007: return "cannot find " + host + " -- check the address (a tunnel address changes every time the host starts listening)";
+    case 12007: return "cannot find " + host + " -- check the address (it changes every time the host starts listening); a new one can take some minutes to work";
     case 12029: return "cannot reach " + host + " -- no internet here, or something on this network blocks it";
     case 12002: return "timed out reaching " + host;
     case 12175: case 12044: case 12045: case 12169: return "the secure connection to " + host + " failed (" + std::to_string(e) + ")";
@@ -398,6 +398,35 @@ static std::string winhttpWhy(DWORD e, const std::string& host)
     default: break;
     }
     return "could not connect to " + host + " (error " + std::to_string(e) + ")";
+}
+
+int netNamePublished(const std::string& host)
+{
+    HINTERNET ses = WinHttpOpen(L"CWEST8086", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) ses = WinHttpOpen(L"CWEST8086", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return -1;
+    WinHttpSetTimeouts(ses, 5000, 5000, 5000, 5000);
+    HINTERNET con = WinHttpConnect(ses, L"cloudflare-dns.com", 443, 0);
+    const std::wstring path = widen("/dns-query?type=A&name=" + host);
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path.c_str(), NULL, WINHTTP_NO_REFERER,
+                                             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
+    std::string body;
+    DWORD status = 0, sz = sizeof(status);
+    if (req && WinHttpSendRequest(req, L"Accept: application/dns-json", (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, NULL) &&
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                            &status, &sz, WINHTTP_NO_HEADER_INDEX) && status == 200)
+    {
+        char buf[4096];
+        DWORD got = 0;
+        while (body.size() < 65536 && WinHttpReadData(req, buf, sizeof(buf), &got) && got > 0) body.append(buf, got);
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    if (body.find("\"Status\":0") != std::string::npos) return body.find("\"Answer\"") != std::string::npos ? 1 : 0;
+    if (body.find("\"Status\":3") != std::string::npos) return 0;
+    return -1;
 }
 
 // Everything the link's threads share. It outlives NetLink::close(): a dial

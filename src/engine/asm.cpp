@@ -9,6 +9,8 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <map>
 
 namespace cw {
@@ -47,7 +49,8 @@ int regIndex(const char* const* tbl, int n, const std::string& s) {
     return -1;
 }
 
-// 0x1234 / 1234h / 1010b / 123 / -5 / +7
+// 0x1234 / 1234h / $0FF / 1010b / 0b1010 / 17o / 17q / 10d / 123 / -5 / +7,
+// with _ between digits wherever it helps (1010_0101b)
 bool parseNumber(const std::string& raw, long long& out) {
     std::string s = trim(raw);
     if (s.empty()) return false;
@@ -57,14 +60,23 @@ bool parseNumber(const std::string& raw, long long& out) {
     else if (s[0] == '+') i = 1;
     std::string t = upper(s.substr(i));
     if (t.empty()) return false;
+    if (isdigit((unsigned char)t[0]) || t[0] == '$') t.erase(std::remove(t.begin(), t.end(), '_'), t.end());
 
     int base = 10;
-    if (t.size() > 2 && t[0] == '0' && t[1] == 'X') { base = 16; t = t.substr(2); }
+    const bool lead0 = t.size() > 2 && t[0] == '0';
+    if (lead0 && t[1] == 'X')                       { base = 16; t = t.substr(2); }
+    else if (t.size() > 2 && t[0] == '$' && isdigit((unsigned char)t[1])) { base = 16; t = t.substr(1); }
     else if (t.size() > 1 && t.back() == 'H')       { base = 16; t.pop_back(); }
-    else if (t.size() > 1 && t.back() == 'B' &&
+    else if (t.size() > 1 && (t.back() == 'B' || t.back() == 'Y') &&
              t.find_first_not_of("01") == t.size() - 1) { base = 2; t.pop_back(); }
+    else if (t.size() > 1 && (t.back() == 'O' || t.back() == 'Q')) { base = 8; t.pop_back(); }
+    else if (t.size() > 1 && t.back() == 'D')       t.pop_back();
+    else if (lead0 && (t[1] == 'B' || t[1] == 'Y')) { base = 2;  t = t.substr(2); }
+    else if (lead0 && (t[1] == 'O' || t[1] == 'Q')) { base = 8;  t = t.substr(2); }
+    else if (lead0 && t[1] == 'H')                  { base = 16; t = t.substr(2); }
     if (t.empty()) return false;
 
+    if (t.size() > 16) return false;
     long long v = 0;
     for (char c : t) {
         int d;
@@ -108,56 +120,26 @@ struct Parsed {
     std::string err;
 };
 
-// split on commas at depth 0
-// Fold "<number> +/- <number>" into one value, so a branch written against a
-// label plus an offset ("loop1+2", which becomes "37+2" once the label is
-// substituted) reaches the encoders as a single number.
-std::string foldSums(const std::string& in) {
-    std::string s = in;
-    for (int pass = 0; pass < 8; ++pass) {
-        bool changed = false;
-        for (size_t i = 0; i < s.size(); ) {
-            if (!isdigit((unsigned char)s[i])) { ++i; continue; }
-            size_t a = i;
-            while (i < s.size() && (isalnum((unsigned char)s[i]) || s[i] == 'x' || s[i] == 'X')) ++i;
-            const size_t aEnd = i;
-            size_t j = i;
-            while (j < s.size() && (s[j] == ' ' || s[j] == '\t')) ++j;
-            if (j >= s.size() || (s[j] != '+' && s[j] != '-')) continue;
-            const int sign = (s[j] == '-') ? -1 : 1;
-            ++j;
-            while (j < s.size() && (s[j] == ' ' || s[j] == '\t')) ++j;
-            if (j >= s.size() || !isdigit((unsigned char)s[j])) continue;
-            size_t b = j;
-            while (j < s.size() && (isalnum((unsigned char)s[j]) || s[j] == 'x' || s[j] == 'X')) ++j;
-
-            long long lv, rv;
-            if (!parseNumber(s.substr(a, aEnd - a), lv)) continue;
-            if (!parseNumber(s.substr(b, j - b), rv)) continue;
-            char buf[24];
-            snprintf(buf, sizeof(buf), "%lld", lv + sign * rv);
-            s = s.substr(0, a) + buf + s.substr(j);
-            i = a;
-            changed = true;
-        }
-        if (!changed) break;
-    }
-    return s;
-}
-
+// Split on commas -- not the ones inside [ ], ( ) or a quoted string.
 std::vector<std::string> splitOps(const std::string& s) {
     std::vector<std::string> out;
     int depth = 0;
+    char quote = 0;
     std::string cur;
     for (char c : s) {
-        if (c == '[') depth++;
-        if (c == ']') depth--;
-        if (c == ',' && depth == 0) { out.push_back(trim(cur)); cur.clear(); }
+        if (quote) { if (c == quote) quote = 0; cur.push_back(c); continue; }
+        if (c == '\'' || c == '"' || c == '`') quote = c;
+        if (c == '[' || c == '(' || c == '{') depth++;
+        if (c == ']' || c == ')' || c == '}') depth--;
+        if (c == ',' && depth <= 0) { out.push_back(trim(cur)); cur.clear(); }
         else cur.push_back(c);
     }
     if (!trim(cur).empty()) out.push_back(trim(cur));
     return out;
 }
+
+// A constant expression with no symbols left in it (defined with ExprEval).
+bool constExpr(const std::string& text, long long& v);
 
 bool parseMem(const std::string& inner, Operand& o, std::string& err) {
     // BX + SI + byte 0x12   /  0x1234  /  BP - 4
@@ -166,10 +148,17 @@ bool parseMem(const std::string& inner, Operand& o, std::string& err) {
     // tokenise into +/- separated terms, keeping the sign
     std::vector<std::pair<int, std::string>> terms;
     std::string cur;
-    int sign = 1;
+    int sign = 1, paren = 0;
     for (size_t i = 0; i < s.size(); i++) {
         const char c = s[i];
-        if (c == '+' || c == '-') {
+        if (c == '(') paren++;
+        if (c == ')') paren--;
+        if ((c == '+' || c == '-') && paren == 0) {
+            // "bx - -2", "bx+-2": a sign right after another one
+            if (trim(cur).empty() && i > 0) {
+                const size_t p = s.find_last_not_of(" \t", i - 1);
+                if (p != std::string::npos && (s[p] == '+' || s[p] == '-')) { if (c == '-') sign = -sign; continue; }
+            }
             if (!trim(cur).empty()) { terms.push_back({ sign, trim(cur) }); cur.clear(); }
             sign = (c == '-') ? -1 : 1;
         } else cur.push_back(c);
@@ -199,8 +188,10 @@ bool parseMem(const std::string& inner, Operand& o, std::string& err) {
         }
         else {
             long long v;
+            if (u.empty()) { err = "bad memory term: " + t.second; return false; }
             if (parseNumber(u, v)) { o.disp += t.first * v; o.hasDisp = true; }
-            else if (!u.empty() && (isalpha((unsigned char)u[0]) || u[0] == '_')) {
+            else if (constExpr(u, v)) { o.disp += t.first * v; o.hasDisp = true; }   // SIZE*2, (3+4)
+            else if (isalpha((unsigned char)u[0]) || u[0] == '_') {
                 o.label = u; o.labelIsDisp = true; o.hasDisp = true;
             } else { err = "bad memory term: " + t.second; return false; }
         }
@@ -345,8 +336,10 @@ bool isIdent(const std::string& s) {
 // so a value may be a number, a register, a label, a whole memory operand or
 // even a complete instruction. Re-run until nothing changes so a define may
 // refer to another one; the pass cap stops a self-referencing define.
-std::string expandDefines(std::string s, const std::map<std::string, std::string>& defs) {
-    if (defs.empty()) return s;
+struct FnDefine { std::vector<std::string> params; std::string body; };
+std::string expandDefines(std::string s, const std::map<std::string, std::string>& defs,
+                          const std::map<std::string, FnDefine>& fns = std::map<std::string, FnDefine>()) {
+    if (defs.empty() && fns.empty()) return s;
     for (int pass = 0; pass < 8; ++pass) {
         std::string out;
         bool changed = false;
@@ -354,7 +347,12 @@ std::string expandDefines(std::string s, const std::map<std::string, std::string
         while (i < s.size()) {
             const unsigned char c0 = (unsigned char)s[i];
             size_t j = i;
-            if (isdigit(c0)) {
+            if (c0 == '\'' || c0 == '"' || c0 == '`') {
+                // text in quotes is only ever itself
+                j = s.find((char)c0, i + 1);
+                j = (j == std::string::npos) ? s.size() : j + 1;
+                out += s.substr(i, j - i);
+            } else if (isdigit(c0)) {
                 // a number such as 0FFh is one token, not a digit + identifier
                 while (j < s.size() && (isalnum((unsigned char)s[j]) || s[j] == '_')) ++j;
                 out += s.substr(i, j - i);
@@ -362,6 +360,38 @@ std::string expandDefines(std::string s, const std::map<std::string, std::string
                 while (j < s.size() && (isalnum((unsigned char)s[j]) || s[j] == '_' || s[j] == '.')) ++j;
                 const std::string tok = s.substr(i, j - i);
                 auto it = defs.find(upper(tok));
+                auto fn = fns.find(upper(tok));
+                size_t open = j;
+                while (open < s.size() && (s[open] == ' ' || s[open] == '\t')) ++open;
+                if (fn != fns.end() && open < s.size() && s[open] == '(') {
+                    // %define NAME(a, b): its arguments, put into its text
+                    int depth = 0;
+                    size_t close = open;
+                    for (; close < s.size(); ++close) {
+                        if (s[close] == '(') ++depth;
+                        if (s[close] == ')' && --depth == 0) break;
+                    }
+                    if (close < s.size()) {
+                        const std::vector<std::string> args = splitOps(s.substr(open + 1, close - open - 1));
+                        std::map<std::string, std::string> sub;
+                        for (size_t k = 0; k < fn->second.params.size(); ++k)
+                            sub[fn->second.params[k]] = k < args.size() ? args[k] : std::string();
+                        // one pass over the body, so an argument is never itself searched
+                        const std::string& b = fn->second.body;
+                        for (size_t k = 0; k < b.size(); ) {
+                            size_t e = k;
+                            while (e < b.size() && (isalnum((unsigned char)b[e]) || b[e] == '_' || b[e] == '.')) ++e;
+                            if (e == k) { out.push_back(b[k++]); continue; }
+                            const std::string w = b.substr(k, e - k);
+                            auto si = sub.find(upper(w));
+                            out += si != sub.end() ? si->second : w;
+                            k = e;
+                        }
+                        changed = true;
+                        i = close + 1;
+                        continue;
+                    }
+                }
                 if (it != defs.end()) { out += it->second; changed = true; }
                 else out += tok;
             } else {
@@ -370,7 +400,7 @@ std::string expandDefines(std::string s, const std::map<std::string, std::string
             }
             i = j;
         }
-        if (!changed) break;
+        if (!changed || out.size() > 65536) break;     // (a define that keeps growing)
         s = out;
     }
     return s;
@@ -867,12 +897,11 @@ std::string foreignReason(const std::string& text) {
         M == "FSUB" || M == "FMUL" || M == "FDIV" || M == "FILD" || M == "FIST" || M == "FINIT" ||
         M == "FWAIT" || M == "FXCH" || M == "FCOM"))
         return M + " is an x87 floating-point instruction - CodeGuru's 8086 has no FPU";
-    static const char* const kDirectives[] = { "ORG","SEGMENT","ENDS","ASSUME","PROC","ENDP","END","TIMES",
-                                               "RESB","RESW","DD","DQ","DT","ALIGN","BITS","USE16","SECTION",
-                                               "GLOBAL","EXTERN","INCLUDE","MACRO","ENDM","OFFSET", nullptr };
+    static const char* const kDirectives[] = { "DT","DO","DY","INCBIN","INCLUDE","MACRO","ENDM","STRUC",
+                                               "ENDSTRUC","ISTRUC","IEND","AT","COMMON","EXTERN","EXTRN", nullptr };
     if (inList(M, kDirectives))
-        return M + " is an assembler directive this assembler doesn't have - it knows DB, DW, EQU and %define"
-               + std::string(M == "ORG" ? " (code is placed wherever the arena puts it)" : "");
+        return M + " is an assembler directive this assembler doesn't have - it knows DB, DW, DD, DQ, RESB, RESW, "
+                   "RESD, TIMES, ALIGN, EQU, ORG and %define, %assign, %macro, %rep, %if";
     if (M.rfind("REP", 0) == 0 && sp != std::string::npos) {
         const std::string op = upper(trim(t.substr(sp)));
         if (knownMnemonic(op) && !inList(op, kStringOps))
@@ -1122,24 +1151,60 @@ std::string lineWarning(const std::string& text, const std::vector<u8>& bytes) {
 // ---------------------------------------------------------------------------
 //  Constant expressions -- the value of an EQU, and of a db / dw item
 //
-//  Numbers in any of the usual spellings, symbols (labels and EQU names), `$`
-//  for the line's own address, + - * / % with the usual precedence, unary
-//  minus and brackets. A symbol that is not known yet is reported through
-//  `unknown` so the caller can try again once more of the file is resolved.
+//  Numbers in any of the usual spellings, 'A' for a character's code, symbols
+//  (labels and EQU names), `$` for the line's own address and `$$` for the
+//  start of the code; + - * / %, << >>, & ^ |, unary - + ~ and brackets, with
+//  the usual precedence. cond() adds the comparisons and && || ! of %if. A
+//  symbol that is not known yet is reported through `unknown` so the caller
+//  can try again once more of the file is resolved.
 // ---------------------------------------------------------------------------
 namespace {
+
+// The characters of a quoted string, or false when `s` is not exactly one.
+bool quotedText(const std::string& s, std::string& out) {
+    if (s.size() < 2 || (s[0] != '\'' && s[0] != '"' && s[0] != '`')) return false;
+    if (s.find(s[0], 1) != s.size() - 1) return false;
+    out = s.substr(1, s.size() - 2);
+    if (s[0] != '`') return true;
+    // `back quotes` know the C escapes
+    std::string e;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i] != '\\' || i + 1 >= out.size()) { e.push_back(out[i]); continue; }
+        const char c = out[++i];
+        if (c == 'x') {
+            int v = 0, n = 0;
+            while (n < 2 && i + 1 < out.size() && isxdigit((unsigned char)out[i + 1])) {
+                const char h = (char)toupper((unsigned char)out[++i]);
+                v = v * 16 + (h <= '9' ? h - '0' : h - 'A' + 10); ++n;
+            }
+            e.push_back((char)v);
+        }
+        else e.push_back(c == 'n' ? '\n' : c == 'r' ? '\r' : c == 't' ? '\t' : c == '0' ? '\0' :
+                         c == 'a' ? '\a' : c == 'b' ? '\b' : c == 'e' ? '\x1b' : c);
+    }
+    out.swap(e);
+    return true;
+}
+
 struct ExprEval {
     const std::string& s;
     const std::map<std::string, int>& syms;
-    long long here;
+    long long here, start;
     size_t i = 0;
     bool bad = false;
     std::string unknown;
 
-    ExprEval(const std::string& text, const std::map<std::string, int>& m, long long at)
-        : s(text), syms(m), here(at) {}
+    ExprEval(const std::string& text, const std::map<std::string, int>& m, long long at, long long from = 0)
+        : s(text), syms(m), here(at), start(from) {}
 
     void ws() { while (i < s.size() && isspace((unsigned char)s[i])) ++i; }
+    bool eat(const char* op) {
+        ws();
+        const size_t n = strlen(op);
+        if (s.compare(i, n, op) != 0) return false;
+        i += n;
+        return true;
+    }
 
     long long primary() {
         ws();
@@ -1147,15 +1212,31 @@ struct ExprEval {
         const unsigned char c = (unsigned char)s[i];
         if (c == '(') {
             ++i;
-            const long long v = sum();
+            const long long v = conds ? cond() : bitOr();
             ws();
             if (i < s.size() && s[i] == ')') ++i; else bad = true;
             return v;
         }
-        if (c == '$') { ++i; return here; }
-        if (isdigit(c)) {
-            size_t j = i;
-            while (j < s.size() && isalnum((unsigned char)s[j])) ++j;
+        if (c == '\'' || c == '"' || c == '`') {
+            const size_t e = s.find((char)c, i + 1);
+            std::string t;
+            if (e == std::string::npos || !quotedText(s.substr(i, e - i + 1), t) || t.empty() || t.size() > 8) {
+                bad = true;
+                return 0;
+            }
+            i = e + 1;
+            unsigned long long v = 0;                        // 'AB' is 4241h: the first one lowest
+            for (size_t k = t.size(); k-- > 0; ) v = (v << 8) | (unsigned char)t[k];
+            return (long long)v;
+        }
+        if (c == '$' && !(i + 1 < s.size() && isdigit((unsigned char)s[i + 1]))) {
+            ++i;
+            if (i < s.size() && s[i] == '$') { ++i; return start; }
+            return here;
+        }
+        if (isdigit(c) || c == '$') {
+            size_t j = i + 1;
+            while (j < s.size() && (isalnum((unsigned char)s[j]) || s[j] == '_')) ++j;
             long long v;
             if (!parseNumber(s.substr(i, j - i), v)) bad = true;
             i = j;
@@ -1174,10 +1255,15 @@ struct ExprEval {
         bad = true;
         return 0;
     }
+    int depth = 0;
     long long unary() {
         ws();
-        if (i < s.size() && s[i] == '-') { ++i; return -unary(); }
+        if (depth > 200) { bad = true; return 0; }
+        struct Deeper { int& d; Deeper(int& x) : d(x) { ++d; } ~Deeper() { --d; } } deeper(depth);
+        if (i < s.size() && s[i] == '-') { ++i; return (long long)(0ull - (unsigned long long)unary()); }
         if (i < s.size() && s[i] == '+') { ++i; return unary(); }
+        if (i < s.size() && s[i] == '~') { ++i; return ~unary(); }
+        if (conds && i < s.size() && s[i] == '!' && s.compare(i, 2, "!=") != 0) { ++i; return !unary(); }
         return primary();
     }
     long long product() {
@@ -1186,9 +1272,11 @@ struct ExprEval {
             ws();
             if (i >= s.size() || (s[i] != '*' && s[i] != '/' && s[i] != '%')) return v;
             const char op = s[i++];
+            if (op != '*' && i < s.size() && s[i] == op) ++i;    // NASM's signed // and %%
             const long long r = unary();
-            if (op == '*') v *= r;
+            if (op == '*') v = (long long)((unsigned long long)v * (unsigned long long)r);
             else if (r == 0) { bad = true; return 0; }       // dividing by zero
+            else if (r == -1) v = (op == '/') ? (long long)(0ull - (unsigned long long)v) : 0;
             else v = (op == '/') ? v / r : v % r;
         }
     }
@@ -1198,18 +1286,81 @@ struct ExprEval {
             ws();
             if (i >= s.size() || (s[i] != '+' && s[i] != '-')) return v;
             const char op = s[i++];
-            const long long r = product();
-            v = (op == '+') ? v + r : v - r;
+            const unsigned long long r = (unsigned long long)product();
+            v = (long long)((op == '+') ? (unsigned long long)v + r : (unsigned long long)v - r);
         }
     }
+    long long shift() {
+        long long v = sum();
+        for (;;) {
+            const bool left = eat("<<");
+            if (!left && !eat(">>")) return v;
+            const long long n = sum();
+            if (n < 0 || n > 63) v = 0;
+            else v = left ? (long long)((unsigned long long)v << n) : (long long)((unsigned long long)v >> n);
+        }
+    }
+    long long bitAnd() {
+        long long v = shift();
+        for (;;) {
+            ws();
+            if (i >= s.size() || s[i] != '&' || s.compare(i, 2, "&&") == 0) return v;
+            ++i;
+            v &= shift();
+        }
+    }
+    long long bitXor() {
+        long long v = bitAnd();
+        while (ws(), i < s.size() && s[i] == '^') { ++i; v ^= bitAnd(); }
+        return v;
+    }
+    long long bitOr() {
+        long long v = bitXor();
+        for (;;) {
+            ws();
+            if (i >= s.size() || s[i] != '|' || s.compare(i, 2, "||") == 0) return v;
+            ++i;
+            v |= bitXor();
+        }
+    }
+    long long compare() {
+        const long long v = bitOr();
+        if (eat("==")) return v == bitOr();
+        if (eat("!=") || eat("<>")) return v != bitOr();
+        if (eat("<=")) return v <= bitOr();
+        if (eat(">=")) return v >= bitOr();
+        if (eat("<")) return v < bitOr();
+        if (eat(">")) return v > bitOr();
+        if (eat("=")) return v == bitOr();
+        return v;
+    }
+    long long both() {
+        long long v = compare();
+        while (eat("&&")) { const long long r = compare(); v = v && r; }
+        return v;
+    }
+    bool conds = false;
+    long long cond() {
+        long long v = both();
+        while (eat("||")) { const long long r = both(); v = v || r; }
+        return v;
+    }
     // The whole text as one expression; false if it is not one.
-    bool run(long long& out) {
-        out = sum();
+    bool run(long long& out, bool withConds = false) {
+        conds = withConds;
+        out = withConds ? cond() : bitOr();
         ws();
         if (i != s.size()) bad = true;
         return !bad && unknown.empty();
     }
 };
+
+bool constExpr(const std::string& text, long long& v) {
+    static const std::map<std::string, int> none;
+    if (text.find('$') != std::string::npos) return false;
+    ExprEval ev(text, none, 0);
+    return ev.run(v);
+}
 
 // Whether an EQU's value is an alias for text -- a register, a memory operand,
 // a size keyword -- rather than a number. Those are substituted the way
@@ -1241,15 +1392,24 @@ bool equIsText(const std::string& v) {
 AsmResult assemble(const std::string& src, const AsmOptions& opt) {
     AsmResult res;
     res.ok = true;
+    auto fail = [&res](int line, const std::string& why) {
+        res.diags.push_back({ line, true, why });
+        res.ok = false;
+    };
 
     // ---- split into lines, peel labels / comments -------------------------
     struct Row {
         int line = 0;
         std::string label;
         std::string body;         // instruction text, may be empty
-        std::vector<std::string> dbItems;   // db / dw: one expression per item
-        bool dbWide = false;      // dw
+        std::vector<std::string> dbItems;   // db / dw / dd / dq: one expression or string per item
+        int  unit = 1;            // bytes per item
         bool isDb = false;
+        bool isAlign = false;     // align N: fills with alignFill up to a multiple of `times`
+        int  alignFill = 0x90;
+        std::string times;        // TIMES count (also RESB's, and ALIGN's N); empty = once
+        int  reps = 1;            // what that came to
+        bool repsOk = true;
         int  altIndex = -1;       // ;$N  -> pick encoding N of `body`
         int  offset = 0, length = 0;
         // NAME EQU expr: a constant symbol. It takes no room; its value is
@@ -1259,137 +1419,527 @@ AsmResult assemble(const std::string& src, const AsmOptions& opt) {
     };
     std::vector<Row> rows;
 
-    // %define NAME value  (%def for short). NASM-style single-line macros:
-    // textual, forward-only (a line only sees the defines above it), and
-    // case-insensitive like everything else here.
+    // The preprocessor, NASM's: single-line macros (%define, textual,
+    // forward-only -- a line only sees the ones above it -- and
+    // case-insensitive like everything else here), %assign, %macro, %rep and
+    // the %if family. Lines wait in `feed`; a macro or a %rep puts its own
+    // lines at the front of it.
     std::map<std::string, std::string> defines;
+    std::map<std::string, FnDefine> fnDefines;
+    struct Feed { std::string text; int line; int mark; };   // mark >= 0: the end of a %rep, and its %if depth
+    struct Macro { int lo = 0, hi = 0; bool greedy = false; std::vector<std::string> defaults; std::vector<Feed> body; };
+    std::map<std::string, std::vector<Macro>> macros;
+    struct Cond { bool active, taken, parent; int line; };
+    std::vector<Cond> conds;
+    std::map<std::string, int> early;      // EQUs already worth a number, for %if / %rep / %assign
+    std::string scope;                     // the last ordinary label: ".x" after "main:" is "main.x"
+    bool orgSet = false;
+    int  base = opt.org;                   // the address of the first byte
+    int  expansions = 0;
 
+    auto expand = [&](const std::string& s) { return expandDefines(s, defines, fnDefines); };
+    // A number needed right now, before any label has an address.
+    auto evalNow = [&](const std::string& text, long long& v, std::string& why, bool cond) {
+        const std::string t = trim(expand(text));
+        ExprEval ev(t, early, 0);
+        if (ev.run(v, cond)) return true;
+        why = !ev.unknown.empty() ? ev.unknown + " has no value yet at this point" : "can't work out: " + (t.empty() ? "(nothing)" : t);
+        return false;
+    };
+    // ";" starts a comment, but not inside quotes.
+    auto commentAt = [](const std::string& s) {
+        char q = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (q) { if (s[i] == q) q = 0; continue; }
+            if (s[i] == ';') return i;
+            if ((s[i] == '\'' || s[i] == '"' || s[i] == '`') && s.find(s[i], i + 1) != std::string::npos) q = s[i];
+        }
+        return std::string::npos;
+    };
+    auto wordEnd = [](const std::string& s, size_t from) {
+        while (from < s.size() && !isspace((unsigned char)s[from])) ++from;
+        return from;
+    };
+    // The size of one item of a data directive, or 0 when `m` is not one.
+    auto dataUnit = [](const std::string& m) {
+        return m == "DB" ? 1 : m == "DW" ? 2 : m == "DD" ? 4 : m == "DQ" ? 8 : 0;
+    };
+    auto resUnit = [](const std::string& m) {
+        return m == "RESB" ? 1 : m == "RESW" ? 2 : m == "RESD" ? 4 : m == "RESQ" ? 8 : 0;
+    };
+    auto startsStatement = [&](const std::string& m) { return dataUnit(m) || resUnit(m) || knownMnemonic(m); };
+    // ".x" belongs to the ordinary label above it.
+    auto qualify = [&](const std::string& s) {
+        if (scope.empty() || s.find('.') == std::string::npos) return s;
+        std::string out;
+        char q = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            const char c = s[i];
+            if (q) { if (c == q) q = 0; out.push_back(c); continue; }
+            if (c == '\'' || c == '"' || c == '`') q = c;
+            const char p = i ? s[i - 1] : ' ', n = i + 1 < s.size() ? s[i + 1] : ' ';
+            if (c == '.' && !isalnum((unsigned char)p) && p != '_' && p != '.' && (isalpha((unsigned char)n) || n == '_'))
+                out += scope;
+            out.push_back(c);
+        }
+        return out;
+    };
+    // 'A' in an instruction is the number 65.
+    auto charsToNumbers = [](const std::string& s) {
+        std::string out;
+        for (size_t i = 0; i < s.size(); ) {
+            const char c = s[i];
+            const size_t e = (c == '\'' || c == '"' || c == '`') ? s.find(c, i + 1) : std::string::npos;
+            long long v;
+            if (e != std::string::npos && constExpr(s.substr(i, e - i + 1), v)) { out += std::to_string(v); i = e + 1; }
+            else { out.push_back(c); ++i; }
+        }
+        return out;
+    };
+    // The items of a data line, with MASM's `N dup (a, b)` written out.
+    std::function<bool(const std::vector<std::string>&, std::vector<std::string>&, std::string&)> dataItems =
+        [&](const std::vector<std::string>& in, std::vector<std::string>& out, std::string& why) {
+        for (const std::string& item : in) {
+            if (item == "?") { out.push_back("0"); continue; }
+            const std::string u = upper(item);
+            size_t d = std::string::npos;
+            if (item[0] != '\'' && item[0] != '"' && item[0] != '`')
+                for (size_t p = u.find("DUP"); p != std::string::npos; p = u.find("DUP", p + 1))
+                    if (p > 0 && (isspace((unsigned char)u[p - 1]) || u[p - 1] == ')') &&
+                        (p + 3 == u.size() || isspace((unsigned char)u[p + 3]) || u[p + 3] == '(')) { d = p; break; }
+            if (d == std::string::npos) { out.push_back(item); continue; }
+            long long n;
+            if (!evalNow(item.substr(0, d), n, why, false)) return false;
+            std::string inner = trim(item.substr(d + 3));
+            if (inner.size() < 2 || inner[0] != '(' || inner.back() != ')') { why = "DUP needs its values in brackets: 4 dup (0)"; return false; }
+            std::vector<std::string> one;
+            if (!dataItems(splitOps(inner.substr(1, inner.size() - 2)), one, why)) return false;
+            if (n < 0 || (long long)out.size() + n * (long long)one.size() > 65536) { why = "DUP count out of range: " + std::to_string(n); return false; }
+            for (long long k = 0; k < n; ++k) out.insert(out.end(), one.begin(), one.end());
+        }
+        return true;
+    };
+
+    std::deque<Feed> feed;
     {
         size_t pos = 0;
         int lineNo = 0;
         while (pos <= src.size()) {
-            size_t nl = src.find('\n', pos);
-            std::string line = src.substr(pos, (nl == std::string::npos ? src.size() : nl) - pos);
-            pos = (nl == std::string::npos) ? src.size() + 1 : nl + 1;
-
-            Row r;
-            r.line = lineNo++;
-
-            // a ";$" comment names the instruction a db line really encodes
-            const size_t alt = line.find(";$");
-            std::string altText;
-            if (alt != std::string::npos) {
-                std::string a = trim(line.substr(alt + 2));
-                r.altIndex = 0;
-                size_t k = 0;
-                while (k < a.size() && isdigit((unsigned char)a[k])) k++;
-                if (k > 0) { r.altIndex = atoi(a.substr(0, k).c_str()); a = trim(a.substr(k)); }
-                if (r.altIndex < 0) r.altIndex = 0;
-                altText = a;
-                line = line.substr(0, alt);
-            } else {
-                const size_t c = line.find(';');
-                if (c != std::string::npos) line = line.substr(0, c);
-            }
-
-            std::string t = trim(line);
-
-            if (!t.empty() && t[0] == '%') {
-                const size_t sp = t.find_first_of(" \t");
-                const std::string dir = upper(t.substr(0, sp));
-                if (dir == "%DEFINE" || dir == "%DEF") {
-                    const std::string rest = (sp == std::string::npos) ? "" : trim(t.substr(sp));
-                    const size_t ne = rest.find_first_of(" \t");
-                    const std::string name = rest.substr(0, ne);
-                    if (!isIdent(name)) {
-                        res.diags.push_back({ r.line, true, dir == "%DEF"
-                            ? "%def needs a name: %def NAME value"
-                            : "%define needs a name: %define NAME value" });
-                        res.ok = false;
-                    } else {
-                        defines[upper(name)] = (ne == std::string::npos) ? "" : trim(rest.substr(ne));
-                    }
-                } else {
-                    res.diags.push_back({ r.line, true, "unknown directive: " + t.substr(0, sp) });
-                    res.ok = false;
-                }
-                rows.push_back(r);
-                if (nl == std::string::npos) break;
-                continue;
-            }
-
-            // NAME EQU value  (also "NAME: EQU value"). A number or an
-            // expression becomes a constant symbol; a register, a memory
-            // operand or an instruction is an alias, substituted like %define.
-            {
-                size_t j = 0;
-                while (j < t.size() && (isalnum((unsigned char)t[j]) || t[j] == '_' || t[j] == '.')) ++j;
-                size_t k = j;
-                while (k < t.size() && (t[k] == ' ' || t[k] == '\t')) ++k;
-                if (k < t.size() && t[k] == ':') { ++k; while (k < t.size() && (t[k] == ' ' || t[k] == '\t')) ++k; }
-                size_t e = k;
-                while (e < t.size() && isalpha((unsigned char)t[e])) ++e;
-                const bool equ = j > 0 && upper(t.substr(k, e - k)) == "EQU" &&
-                                 (e == t.size() || t[e] == ' ' || t[e] == '\t');
-                if (equ) {
-                    const std::string name = upper(t.substr(0, j));
-                    const std::string value = trim(expandDefines(trim(t.substr(e)), defines));
-                    if (!isIdent(name) || regIndex(R8, 8, name) >= 0 || regIndex(R16, 8, name) >= 0 ||
-                        regIndex(SEG4, 4, name) >= 0) {
-                        res.diags.push_back({ r.line, true, "EQU needs a name of its own: NAME equ value" });
-                        res.ok = false;
-                    } else if (value.empty()) {
-                        res.diags.push_back({ r.line, true, "EQU needs a value: " + name + " equ value" });
-                        res.ok = false;
-                    } else if (equIsText(value)) {
-                        defines[name] = value;          // an alias, from here on
-                    } else {
-                        r.equName = name;
-                        r.equExpr = value;
-                    }
-                    rows.push_back(r);
-                    if (nl == std::string::npos) break;
-                    continue;
-                }
-            }
-
-            // label:  -- but ES: / CS: / SS: / DS: are segment-override prefixes
-            const size_t colon = t.find(':');
-            if (colon != std::string::npos) {
-                std::string lab = trim(t.substr(0, colon));
-                const std::string labU = upper(lab);
-                const bool isSegPrefix = trim(t.substr(colon + 1)).empty() &&
-                                         regIndex(SEG4, 4, labU) >= 0;
-                if (!lab.empty() && !isSegPrefix &&
-                    lab.find_first_of(" \t[]") == std::string::npos) {
-                    r.label = labU;
-                    t = trim(t.substr(colon + 1));
-                }
-            }
-            r.body = t;
-            if (!altText.empty()) {
-                // The ";$" note IS the instruction: editing it re-derives the db
-                // bytes in front of it, rather than the other way round.
-                r.body = altText;
-            }
-            r.body = trim(expandDefines(r.body, defines));
-            rows.push_back(r);
+            const size_t nl = src.find('\n', pos);
+            feed.push_back({ src.substr(pos, (nl == std::string::npos ? src.size() : nl) - pos), lineNo++, -1 });
             if (nl == std::string::npos) break;
+            pos = nl + 1;
         }
     }
 
-    // ---- db / dw: the size is fixed by the item count -----------------------
-    // The values are worked out at emit time, so an item may be a number, a
-    // label, an EQU name or an expression of them.
-    for (Row& r : rows) {
-        if (r.body.empty()) continue;
-        const std::string m = upper(r.body.substr(0, r.body.find_first_of(" \t")));
-        if (m != "DB" && m != "DW") continue;
-        r.dbItems = splitOps(trim(r.body.substr(2)));
-        r.dbWide = (m == "DW");
-        r.isDb = true;
-        r.length = (int)r.dbItems.size() * (r.dbWide ? 2 : 1);
+    // a %macro or %rep whose body is being read
+    struct Collect { bool on = false, rep = false; int line = 0, nest = 0; long long count = 0; std::string name; Macro m; } col;
+
+    while (!feed.empty()) {
+        const Feed fl = feed.front();
+        feed.pop_front();
+        if (fl.mark >= 0) continue;
+        if (rows.size() > 60000) { fail(fl.line, "the macros here never stop producing lines"); break; }
+
+        std::string line = fl.text;
+        Row r;
+        r.line = fl.line;
+
+        // a ";$" comment names the instruction a db line really encodes
+        const size_t alt = line.find(";$");
+        std::string altText;
+        if (alt != std::string::npos) {
+            std::string a = trim(line.substr(alt + 2));
+            r.altIndex = 0;
+            size_t k = 0;
+            while (k < a.size() && isdigit((unsigned char)a[k])) k++;
+            if (k > 0) { r.altIndex = atoi(a.substr(0, k).c_str()); a = trim(a.substr(k)); }
+            if (r.altIndex < 0) r.altIndex = 0;
+            altText = a;
+            line = line.substr(0, alt);
+        } else {
+            const size_t c = commentAt(line);
+            if (c != std::string::npos) line = line.substr(0, c);
+        }
+
+        std::string t = trim(line);
+        const std::string dir = (!t.empty() && t[0] == '%') ? upper(t.substr(0, wordEnd(t, 0))) : std::string();
+        const std::string rest = dir.empty() ? std::string() : trim(t.substr(wordEnd(t, 0)));
+        const bool isMacroDir = (dir == "%MACRO" || dir == "%IMACRO");
+
+        // ---- the body of a %macro / %rep, up to its own end ----------------
+        if (col.on) {
+            const bool opens = col.rep ? dir == "%REP" : isMacroDir;
+            const bool closes = col.rep ? dir == "%ENDREP" : (dir == "%ENDMACRO" || dir == "%ENDM");
+            if (opens) col.nest++;
+            if (closes && col.nest-- == 0) {
+                col.on = false;
+                if (!col.rep) macros[col.name].push_back(col.m);
+                else if ((long long)col.m.body.size() * col.count > 60000) fail(col.line, "%rep repeats too many lines");
+                else {
+                    std::vector<Feed> all;
+                    for (long long k = 0; k < col.count; ++k)
+                        for (Feed b : col.m.body) {
+                            if (k) b.line = col.line;       // the repeats belong to the %rep line
+                            all.push_back(b);
+                        }
+                    all.push_back({ std::string(), col.line, (int)conds.size() });
+                    feed.insert(feed.begin(), all.begin(), all.end());
+                }
+            }
+            else col.m.body.push_back(fl);
+            rows.push_back(r);
+            continue;
+        }
+
+        // ---- %if and friends, seen even while skipping ----------------------
+        if (!dir.empty()) {
+            const bool on = conds.empty() || conds.back().active;
+            const bool isElif = dir.rfind("%ELIF", 0) == 0 || dir.rfind("%ELSEIF", 0) == 0;
+            if (dir.rfind("%IF", 0) == 0 || isElif) {
+                const std::string kind = dir.substr(isElif ? (dir[3] == 'S' ? 7 : 5) : 3);
+                if (isElif && conds.empty()) { fail(r.line, dir + " without a %if above it"); rows.push_back(r); continue; }
+                const bool look = isElif ? (conds.back().parent && !conds.back().taken) : on;
+                bool yes = false;
+                if (look) {
+                    if (kind == "DEF" || kind == "NDEF") {
+                        const std::string n = upper(rest);
+                        yes = (defines.count(n) || fnDefines.count(n)) == (kind == "DEF");
+                    } else if (kind == "MACRO" || kind == "NMACRO") {
+                        yes = (macros.count(upper(rest.substr(0, wordEnd(rest, 0)))) != 0) == (kind == "MACRO");
+                    } else if (kind == "IDN" || kind == "IDNI" || kind == "NIDN" || kind == "NIDNI") {
+                        const std::vector<std::string> ab = splitOps(expand(rest));
+                        const bool any = kind.back() == 'I';
+                        const std::string a = ab.size() > 0 ? ab[0] : "", b = ab.size() > 1 ? ab[1] : "";
+                        yes = (any ? upper(a) == upper(b) : a == b) == (kind[0] == 'I');
+                    } else if (kind == "EMPTY" || kind == "NEMPTY") {
+                        yes = trim(expand(rest)).empty() == (kind == "EMPTY");
+                    } else if (kind.empty() || kind == "N") {
+                        long long v = 0;
+                        std::string why;
+                        if (!evalNow(rest, v, why, true)) fail(r.line, dir + ": " + why);
+                        else yes = (v != 0) == kind.empty();
+                    } else fail(r.line, "unknown directive: " + t.substr(0, wordEnd(t, 0)));
+                }
+                if (isElif) { conds.back().active = yes; if (yes) conds.back().taken = true; }
+                else conds.push_back({ yes, yes, on, r.line });
+                rows.push_back(r);
+                continue;
+            }
+            if (dir == "%ELSE" || dir == "%ENDIF") {
+                if (conds.empty()) fail(r.line, dir + " without a %if above it");
+                else if (dir == "%ENDIF") conds.pop_back();
+                else { Cond& c = conds.back(); c.active = c.parent && !c.taken; c.taken = true; }
+                rows.push_back(r);
+                continue;
+            }
+        }
+        if (!conds.empty() && !conds.back().active) { rows.push_back(r); continue; }
+
+        // ---- the other % directives ------------------------------------------
+        if (!dir.empty()) {
+            if (dir == "%DEFINE" || dir == "%DEF" || dir == "%IDEFINE" || dir == "%XDEFINE" || dir == "%IXDEFINE" ||
+                dir == "%ASSIGN" || dir == "%IASSIGN") {
+                size_t ne = 0;
+                while (ne < rest.size() && !isspace((unsigned char)rest[ne]) && rest[ne] != '(') ++ne;
+                const std::string name = rest.substr(0, ne);
+                std::string value = ne < rest.size() ? rest.substr(ne) : std::string();
+                std::string low = dir;
+                for (char& c : low) c = (char)tolower((unsigned char)c);
+                if (!isIdent(name))
+                    fail(r.line, low + " needs a name: " + low + " NAME value");
+                else if (dir == "%ASSIGN" || dir == "%IASSIGN") {
+                    long long v;
+                    std::string why;
+                    if (!evalNow(value, v, why, false)) fail(r.line, "%assign " + name + ": " + why);
+                    else defines[upper(name)] = std::to_string(v);
+                }
+                else if (!value.empty() && value[0] == '(') {
+                    const size_t close = value.find(')');
+                    if (close == std::string::npos) fail(r.line, low + " " + name + ": missing )");
+                    else {
+                        FnDefine fd;
+                        for (const std::string& p : splitOps(value.substr(1, close - 1))) fd.params.push_back(upper(p));
+                        fd.body = trim(value.substr(close + 1));
+                        fnDefines[upper(name)] = fd;
+                    }
+                }
+                else defines[upper(name)] = trim(dir.find('X') != std::string::npos ? expand(value) : value);
+            }
+            else if (dir == "%UNDEF") { defines.erase(upper(rest)); fnDefines.erase(upper(rest)); }
+            else if (isMacroDir) {
+                // %macro NAME 2   /   1-3 default, default   /   1+
+                const size_t ne = wordEnd(rest, 0);
+                const std::string name = rest.substr(0, ne);
+                std::string spec = ne < rest.size() ? trim(rest.substr(ne)) : std::string();
+                col = Collect();
+                col.on = true;
+                col.line = r.line;
+                col.name = upper(name);
+                const size_t se = wordEnd(spec, 0);
+                std::string cnt = spec.substr(0, se);
+                if (se < spec.size()) col.m.defaults = splitOps(trim(spec.substr(se)));
+                if (!cnt.empty() && cnt.back() == '+') { col.m.greedy = true; cnt.pop_back(); }
+                const size_t dash = cnt.find('-');
+                long long lo = 0, hi = 0;
+                bool good = isIdent(name) && parseNumber(cnt.substr(0, dash), lo);
+                hi = lo;
+                if (dash != std::string::npos) {
+                    if (cnt.substr(dash + 1) == "*") hi = 1000;
+                    else good = good && parseNumber(cnt.substr(dash + 1), hi);
+                }
+                if (!good) fail(r.line, "%macro needs a name and how many parameters it takes: %macro NAME 2");
+                col.m.lo = (int)lo;
+                col.m.hi = (int)hi;
+            }
+            else if (dir == "%REP") {
+                col = Collect();
+                col.on = col.rep = true;
+                col.line = r.line;
+                std::string why;
+                if (!evalNow(rest, col.count, why, false)) { fail(r.line, "%rep: " + why); col.count = 0; }
+                if (col.count < 0) col.count = 0;
+                if (col.count > 65536) { fail(r.line, "%rep count out of range"); col.count = 0; }
+            }
+            else if (dir == "%EXITREP") {
+                bool inRep = false;
+                for (const Feed& x : feed) if (x.mark >= 0) inRep = true;
+                if (!inRep) fail(r.line, "%exitrep outside a %rep");
+                while (inRep && !feed.empty()) {
+                    const int mark = feed.front().mark;
+                    feed.pop_front();
+                    if (mark >= 0) { conds.resize(std::min(conds.size(), (size_t)mark)); break; }
+                }
+            }
+            else if (dir == "%ERROR" || dir == "%FATAL") fail(r.line, rest.empty() ? dir : rest);
+            else if (dir == "%WARNING") { res.diags.push_back({ r.line, false, rest }); res.hasWarning = true; }
+            else if (dir == "%ENDREP" || dir == "%ENDMACRO" || dir == "%ENDM")
+                fail(r.line, dir + std::string(" without a ") + (dir == "%ENDREP" ? "%rep" : "%macro") + " above it");
+            else if (dir == "%INCLUDE")
+                fail(r.line, "%include isn't supported - a survivor is one file, so paste the other one in");
+            else fail(r.line, "unknown directive: " + t.substr(0, wordEnd(t, 0)));
+            rows.push_back(r);
+            continue;
+        }
+
+        // [bits 16], [org 100h]: the same directives, in brackets
+        if (t.size() > 2 && t[0] == '[' && t.back() == ']') {
+            const std::string in = trim(t.substr(1, t.size() - 2));
+            const std::string w = upper(in.substr(0, wordEnd(in, 0)));
+            if (w == "BITS" || w == "ORG" || w == "CPU" || w == "SECTION" || w == "SEGMENT" || w == "GLOBAL") t = in;
+        }
+
+        // NAME EQU value  (also "NAME: EQU value"). A number or an
+        // expression becomes a constant symbol; a register, a memory
+        // operand or an instruction is an alias, substituted like %define.
+        {
+            size_t j = 0;
+            while (j < t.size() && (isalnum((unsigned char)t[j]) || t[j] == '_' || t[j] == '.')) ++j;
+            size_t k = j;
+            while (k < t.size() && (t[k] == ' ' || t[k] == '\t')) ++k;
+            if (k < t.size() && t[k] == ':') { ++k; while (k < t.size() && (t[k] == ' ' || t[k] == '\t')) ++k; }
+            size_t e = k;
+            while (e < t.size() && isalpha((unsigned char)t[e])) ++e;
+            const bool equ = j > 0 && upper(t.substr(k, e - k)) == "EQU" &&
+                             (e == t.size() || t[e] == ' ' || t[e] == '\t');
+            if (equ) {
+                const std::string name = upper(qualify(t.substr(0, j)));
+                const std::string value = trim(qualify(expand(trim(t.substr(e)))));
+                std::string str;
+                if (!isIdent(name) || regIndex(R8, 8, name) >= 0 || regIndex(R16, 8, name) >= 0 ||
+                    regIndex(SEG4, 4, name) >= 0) {
+                    fail(r.line, "EQU needs a name of its own: NAME equ value");
+                } else if (value.empty()) {
+                    fail(r.line, "EQU needs a value: " + name + " equ value");
+                } else if (equIsText(value)) {
+                    defines[name] = value;          // an alias, from here on
+                } else {
+                    r.equName = name;
+                    r.equExpr = value;
+                    long long v;
+                    ExprEval ev(r.equExpr, early, 0);
+                    if (value.find('$') == std::string::npos && ev.run(v)) early[name] = (int)v;
+                }
+                rows.push_back(r);
+                continue;
+            }
+        }
+
+        // label:  -- but ES: / CS: / SS: / DS: are segment-override prefixes
+        auto setLabel = [&](const std::string& name) {
+            r.label = upper(name[0] == '.' ? qualify(name) : name);
+            if (name[0] != '.') scope = upper(name);
+        };
+        const size_t colon = t.find(':');
+        if (colon != std::string::npos) {
+            std::string lab = trim(t.substr(0, colon));
+            const std::string labU = upper(lab);
+            const bool isSegPrefix = trim(t.substr(colon + 1)).empty() &&
+                                     regIndex(SEG4, 4, labU) >= 0;
+            if (!lab.empty() && !isSegPrefix &&
+                lab.find_first_of(" \t[]'\"`") == std::string::npos) {
+                setLabel(lab);
+                t = trim(t.substr(colon + 1));
+            }
+        }
+        if (!altText.empty()) {
+            // The ";$" note IS the instruction: editing it re-derives the db
+            // bytes in front of it, rather than the other way round.
+            t = altText;
+        }
+
+        // ---- a %macro by name: its lines, with the arguments put in ----------
+        {
+            const size_t we = wordEnd(t, 0);
+            auto mi = macros.find(upper(t.substr(0, we)));
+            if (mi != macros.end()) {
+                const std::string argText = trim(t.substr(we));
+                std::vector<std::string> args = splitOps(argText);
+                const Macro* m = nullptr;
+                for (const Macro& c : mi->second)
+                    if ((int)args.size() >= c.lo && ((int)args.size() <= c.hi || c.greedy)) m = &c;
+                rows.push_back(r);                       // the label in front, if any
+                if (!m) {
+                    fail(r.line, "macro " + t.substr(0, we) + " doesn't take " + std::to_string(args.size()) + " parameter(s)");
+                    continue;
+                }
+                if (++expansions > 4000) { fail(r.line, "macro " + t.substr(0, we) + " keeps calling itself"); break; }
+                if (m->greedy && (int)args.size() > m->hi && m->hi > 0) {
+                    // the last parameter takes everything that is left
+                    std::string tail;
+                    for (size_t k = (size_t)m->hi - 1; k < args.size(); ++k) tail += (tail.empty() ? "" : ", ") + args[k];
+                    args.resize((size_t)m->hi - 1);
+                    args.push_back(tail);
+                }
+                for (size_t k = args.size(); k < (size_t)m->hi && k - (size_t)m->lo < m->defaults.size(); ++k)
+                    args.push_back(m->defaults[k - (size_t)m->lo]);
+                for (std::string& a : args) if (a.size() >= 2 && a[0] == '{' && a.back() == '}') a = a.substr(1, a.size() - 2);
+                const std::string own = "..@" + std::to_string(expansions) + ".";
+                std::vector<Feed> out;
+                for (const Feed& b : m->body) {
+                    std::string s;
+                    for (size_t k = 0; k < b.text.size(); ) {
+                        if (b.text[k] != '%' || k + 1 >= b.text.size()) { s.push_back(b.text[k++]); continue; }
+                        const char n = b.text[k + 1];
+                        if (n == '%') { s += own; k += 2; continue; }        // %%label: this use's own
+                        size_t d = k + 1;
+                        const bool brace = n == '{';
+                        if (brace) ++d;
+                        size_t e = d;
+                        while (e < b.text.size() && isdigit((unsigned char)b.text[e])) ++e;
+                        if (e == d || (brace && (e >= b.text.size() || b.text[e] != '}'))) { s.push_back(b.text[k++]); continue; }
+                        const int idx = atoi(b.text.substr(d, e - d).c_str());
+                        if (idx == 0) s += std::to_string(args.size());
+                        else if (idx <= (int)args.size()) s += args[(size_t)idx - 1];
+                        k = e + (brace ? 1 : 0);
+                    }
+                    out.push_back({ s, r.line, b.mark });
+                }
+                feed.insert(feed.begin(), out.begin(), out.end());
+                continue;
+            }
+        }
+
+        t = trim(expand(t));
+        std::string m = upper(t.substr(0, wordEnd(t, 0)));
+
+        // "buffer db 0", "main proc": a name in front without its colon
+        {
+            const std::string after = trim(t.substr(std::min(t.size(), m.size())));
+            const std::string m2 = upper(after.substr(0, wordEnd(after, 0)));
+            if (!after.empty() && isIdent(m) && !startsStatement(m) && m != "TIMES" && r.label.empty() &&
+                (dataUnit(m2) || resUnit(m2) || m2 == "TIMES" || m2 == "PROC" || m2 == "ENDP" || m2 == "ENDS" || m2 == "SEGMENT")) {
+                if (m2 != "ENDP" && m2 != "ENDS" && m2 != "SEGMENT") setLabel(t.substr(0, m.size()));
+                t = (dataUnit(m2) || resUnit(m2) || m2 == "TIMES") ? after : std::string();
+                m = t.empty() ? std::string() : m2;
+            }
+        }
+
+        // ---- directives about the file rather than the code ------------------
+        if (m == "BITS" || m == "USE32" || m == "USE64") {
+            const std::string n = trim(t.substr(m.size()));
+            if (m != "BITS" || n != "16") fail(r.line, "CodeGuru's survivors are 16-bit code: only BITS 16");
+            t.clear();
+        }
+        else if (m == "ORG") {
+            long long v;
+            std::string why;
+            if (!evalNow(t.substr(3), v, why, false)) fail(r.line, "ORG: " + why);
+            else if (v < 0 || v > 0xFFFF) fail(r.line, "ORG is an address from 0 to 0FFFFh");
+            else if (orgSet && base != (int)v) fail(r.line, "ORG is already set");
+            else { base = (int)v; orgSet = true; }
+            t.clear();
+        }
+        else if (m == "USE16" || m == "CPU" || m == "SECTION" || m == "SEGMENT" || m == "GLOBAL" || m == "PUBLIC" ||
+                 m == "ASSUME" || m == "END" || m == "ENDS" || m == "ENDP" || m == ".MODEL" || m == ".CODE" ||
+                 m == ".DATA" || m == ".STACK" || m == ".8086")
+            t.clear();                               // nothing to do for a bare block of code
+        if (t.empty()) { rows.push_back(r); continue; }
+
+        t = qualify(t);
+
+        // ---- TIMES n statement -------------------------------------------------
+        if (m == "TIMES") {
+            const std::string s = trim(t.substr(5));
+            size_t at = std::string::npos;
+            char q = 0;
+            for (size_t i = 0; i < s.size() && at == std::string::npos; ) {
+                const char c = s[i];
+                if (q) { if (c == q) q = 0; ++i; continue; }
+                if (c == '\'' || c == '"' || c == '`') { q = c; ++i; continue; }
+                if (!isalnum((unsigned char)c) && c != '_' && c != '.' && c != '$') { ++i; continue; }
+                size_t e = i;
+                while (e < s.size() && (isalnum((unsigned char)s[e]) || s[e] == '_' || s[e] == '.' || s[e] == '$')) ++e;
+                if (i > 0 && startsStatement(upper(s.substr(i, e - i)))) at = i;
+                i = e;
+            }
+            if (at == std::string::npos) {
+                fail(r.line, "TIMES needs a count and what to repeat: times 4 db 0");
+                rows.push_back(r);
+                continue;
+            }
+            r.times = trim(s.substr(0, at));
+            t = trim(s.substr(at));
+            m = upper(t.substr(0, wordEnd(t, 0)));
+        }
+
+        // ---- data ---------------------------------------------------------------
+        if (const int unit = dataUnit(m)) {
+            std::string why;
+            r.isDb = true;
+            r.unit = unit;
+            if (!dataItems(splitOps(trim(t.substr(2))), r.dbItems, why)) fail(r.line, why);
+        }
+        else if (const int runit = resUnit(m)) {
+            // room for n items: on its own or repeated, it is n (times) zeros
+            const std::string n = trim(t.substr(4));
+            r.isDb = true;
+            r.unit = runit;
+            r.dbItems.push_back("0");
+            if (n.empty()) fail(r.line, m + " needs a count: " + m + " 4");
+            r.times = r.times.empty() ? n : "(" + r.times + ")*(" + n + ")";
+        }
+        else if (m == "ALIGN" || m == "ALIGNB") {
+            const std::vector<std::string> a = splitOps(trim(t.substr(m.size())));
+            r.isAlign = true;
+            r.times = a.empty() ? std::string() : a[0];
+            r.alignFill = (m == "ALIGNB") ? 0 : 0x90;
+            if (a.empty()) { fail(r.line, "ALIGN needs a number: align 16"); r.isAlign = false; }
+            if (a.size() > 1) {
+                const std::string f = trim(a[1]);
+                const std::string fu = upper(f.substr(0, wordEnd(f, 0)));
+                const std::string fv = fu == "DB" ? trim(f.substr(2)) : fu == "RESB" ? std::string("0") : fu == "NOP" ? std::string("0x90") : f;
+                long long v;
+                std::string why;
+                if (evalNow(fv, v, why, false)) r.alignFill = (int)(v & 0xFF);
+                else fail(r.line, "ALIGN can fill with one byte only: align 16, db 0");
+            }
+        }
+        else r.body = charsToNumbers(t);
+        rows.push_back(r);
     }
+    if (col.on) fail(col.line, col.rep ? "%rep without its %endrep" : "%macro without its %endmacro");
+    for (const Cond& c : conds) fail(c.line, "%if without its %endif");
 
     // a name defined twice is an error, whichever way it was defined
     {
@@ -1398,11 +1948,9 @@ AsmResult assemble(const std::string& src, const AsmOptions& opt) {
             const std::string& n = !r.equName.empty() ? r.equName : r.label;
             if (n.empty()) continue;
             auto it = seen.find(n);
-            if (it != seen.end()) {
-                res.diags.push_back({ r.line, true, n + " is already defined on line " +
-                                                    std::to_string(it->second + 1) });
-                res.ok = false;
-            } else seen[n] = r.line;
+            if (it != seen.end())
+                fail(r.line, n + " is already defined on line " + std::to_string(it->second + 1));
+            else seen[n] = r.line;
         }
     }
 
@@ -1411,6 +1959,23 @@ AsmResult assemble(const std::string& src, const AsmOptions& opt) {
     // be, and that distance depends on every branch size before it. Start with
     // the shortest guess and re-run until nothing moves.
     std::map<std::string, int> labels;
+
+    // ".x" written under another label than the one it belongs to: still found
+    // when there is only one ".x" in the file.
+    std::map<std::string, std::string> onlyLocal;
+    for (const Row& r : rows) {
+        const size_t dot = r.label.rfind('.');
+        if (dot == std::string::npos) continue;
+        auto ins = onlyLocal.emplace(r.label.substr(dot), r.label);
+        if (!ins.second) ins.first->second.clear();
+    }
+    auto findLabel = [&](const std::string& U) {
+        auto it = labels.find(U);
+        const size_t dot = U.rfind('.');
+        if (it != labels.end() || dot == std::string::npos) return it;
+        auto lo = onlyLocal.find(U.substr(dot));
+        return (lo == onlyLocal.end() || lo->second.empty()) ? it : labels.find(lo->second);
+    };
 
     // Words that look like identifiers but are part of the syntax, so they are
     // never label references.
@@ -1435,18 +2000,19 @@ AsmResult assemble(const std::string& src, const AsmOptions& opt) {
         size_t i = 0;
         while (i < ops.size()) {
             const unsigned char c0 = (unsigned char)ops[i];
-            // "$" is this instruction's own address, as every assembler spells it
-            if (c0 == '$') {
-                char buf[24];
-                snprintf(buf, sizeof(buf), "%d", r.offset);
-                out += buf;
-                ++i;
+            // "$" is this instruction's own address, as every assembler spells
+            // it, "$$" the start of the code -- and "$0FF" a hex number
+            const bool hexNum = c0 == '$' && i + 1 < ops.size() && isdigit((unsigned char)ops[i + 1]);
+            if (c0 == '$' && !hexNum) {
+                const bool start = i + 1 < ops.size() && ops[i + 1] == '$';
+                out += std::to_string(start ? base : r.offset);
+                i += start ? 2 : 1;
                 continue;
             }
-            if (isdigit(c0)) {
+            if (isdigit(c0) || hexNum) {
                 // a number is one token however it is spelled: "100h" must not
                 // read as 100 followed by a symbol called h
-                size_t j = i;
+                size_t j = i + 1;
                 while (j < ops.size() && (isalnum((unsigned char)ops[j]) || ops[j] == '_')) ++j;
                 out += ops.substr(i, j - i);
                 i = j;
@@ -1457,41 +2023,47 @@ AsmResult assemble(const std::string& src, const AsmOptions& opt) {
             size_t j = i;
             while (j < ops.size()) {
                 const unsigned char c = (unsigned char)ops[j];
-                if (!isalnum(c) && c != '_' && c != '.') break;
+                if (!isalnum(c) && c != '_' && c != '.' && c != '@') break;
                 ++j;
             }
             const std::string tok = ops.substr(i, j - i);
             const std::string U = upper(tok);
             long long dummy;
-            char buf[32];
 
-            if (isReserved(U) || parseNumber(tok, dummy)) {
-                out += tok;                       // syntax, or a number like 0FFh
-            } else {
-                auto it = labels.find(U);
-                if (it != labels.end())      { snprintf(buf, sizeof(buf), "%d", it->second); out += buf; }
-                else if (!haveLabels)        { snprintf(buf, sizeof(buf), "%d", r.offset); out += buf; }
-                else { out += tok; if (unknown && unknown->empty()) *unknown = tok; }
-            }
+            auto it = findLabel(U);
+            if (U == "OFFSET" && it == labels.end()) { }         // MASM's "offset label" is the label
+            else if (isReserved(U))      out += tok;             // syntax
+            else if (it != labels.end()) out += std::to_string(it->second);
+            else if (parseNumber(tok, dummy)) out += tok;        // a number like FFh
+            else if (!haveLabels)        out += std::to_string(r.offset);
+            else { out += tok; if (unknown && unknown->empty()) *unknown = tok; }
             i = j;
         }
-        out = foldSums(out);
 
-        // A whole operand that is a constant expression foldSums cannot do --
-        // "mov ax, SIZE*2", "push (END-START)/2" -- is worked out here. Only
-        // those: an operand that already assembles keeps its exact spelling.
+        // An operand that is a constant expression -- "mov ax, SIZE*2+1",
+        // "jmp short $+4", "add bx, 1 << 4" -- is worked out here. Only those:
+        // an operand that already reads as a number keeps its exact spelling,
+        // and parseMem adds up what stands inside [ ].
         const size_t msp = mnemEnd(out);
         if (msp == std::string::npos) return out;
         std::vector<std::string> ops2 = splitOps(out.substr(msp));
         bool folded = false;
-        static const std::map<std::string, int> kNoSyms;
         for (std::string& op : ops2) {
-            if (op.find_first_of("*/%()") == std::string::npos) continue;
             if (op.find_first_of("[]:") != std::string::npos) continue;
-            ExprEval ev(op, kNoSyms, r.offset);
+            size_t from = 0;                                     // past BYTE, SHORT and the like
+            for (;;) {
+                size_t e = from;
+                while (e < op.size() && isalpha((unsigned char)op[e])) ++e;
+                const std::string w = upper(op.substr(from, e - from));
+                if (w != "BYTE" && w != "WORD" && w != "SHORT" && w != "NEAR" && w != "PTR") break;
+                while (e < op.size() && isspace((unsigned char)op[e])) ++e;
+                from = e;
+            }
             long long v;
-            if (!ev.run(v)) continue;
-            op = std::to_string(v);
+            const std::string x = op.substr(from);
+            if (x.empty() || parseNumber(x, v) || x.find_first_of("+-*/%()&|^~<>") == std::string::npos) continue;
+            if (!constExpr(x, v)) continue;
+            op = op.substr(0, from) + std::to_string(v);
             folded = true;
         }
         if (!folded) return out;
@@ -1509,7 +2081,7 @@ AsmResult assemble(const std::string& src, const AsmOptions& opt) {
             bool progress = false;
             for (Row& r : rows) {
                 if (r.equName.empty() || r.equDone) continue;
-                ExprEval ev(r.equExpr, labels, r.offset);
+                ExprEval ev(r.equExpr, labels, r.offset, base);
                 long long v;
                 if (ev.run(v)) { labels[r.equName] = (int)v; r.equDone = true; progress = true; }
             }
@@ -1517,6 +2089,38 @@ AsmResult assemble(const std::string& src, const AsmOptions& opt) {
         }
         for (Row& r : rows)
             if (!r.equName.empty() && !r.equDone && !labels.count(r.equName)) labels[r.equName] = 0;
+    };
+
+    // How many times a row is repeated, now that `$` and the labels are known.
+    auto countReps = [&](Row& r, int at, std::string* why) {
+        r.reps = 1;
+        r.repsOk = true;
+        if (r.times.empty()) return;
+        ExprEval ev(r.times, labels, at, base);
+        long long v = 0;
+        const bool ok = ev.run(v);
+        if (r.isAlign) {
+            if (!ok || v < 1 || v > 65536) { r.repsOk = false; v = 1; if (why) *why = "ALIGN needs a number from 1 up: " + r.times; }
+            r.reps = (int)((v - (at - base) % v) % v);
+            return;
+        }
+        if (!ok || v < 0 || v > 65536) {
+            r.repsOk = false;
+            if (why) *why = !ev.unknown.empty() ? "unknown symbol: " + ev.unknown
+                          : !ok ? "bad count: " + r.times
+                          : v < 0 ? "the count came to " + std::to_string(v) + " - the code before it is already longer than that"
+                                  : "the count came to " + std::to_string(v) + " - a survivor is at most 512 bytes";
+            v = 0;
+        }
+        r.reps = (int)v;
+    };
+    // The bytes of one repeat of a data row.
+    auto dataLength = [](const Row& r) {
+        int n = 0;
+        std::string s;
+        for (const std::string& item : r.dbItems)
+            n += quotedText(item, s) ? (int)((s.size() + (size_t)r.unit - 1) / (size_t)r.unit) * r.unit : r.unit;
+        return n;
     };
 
     // encodeVariants is the expensive part, and the sizing passes and the
@@ -1532,30 +2136,37 @@ AsmResult assemble(const std::string& src, const AsmOptions& opt) {
         return encMemo.emplace(std::move(key), encodeVariants(text, at)).first->second;
     };
 
-    for (int iter = 0; iter < 8; ++iter) {
+    for (int iter = 0; iter < 16; ++iter) {
         bool changed = false;
         labels.clear();
-        int at = opt.org;
+        int at = base;
         for (Row& r : rows) {
             if (r.offset != at) { r.offset = at; changed = true; }
             if (!r.label.empty()) labels[r.label] = at;
             at += r.length;
         }
         resolveEqus();
-        at = opt.org;
+        at = base;
         for (Row& r : rows) {
             r.offset = at;
-            if (!r.isDb && !r.body.empty()) {
+            countReps(r, at, nullptr);
+            int len = 0;
+            if (r.isAlign)   len = r.reps;
+            else if (r.isDb) len = r.reps * dataLength(r);
+            else if (!r.body.empty()) {
                 std::string unk;
-                const std::vector<std::vector<u8>>& v = encodeMemo(bodyWithLabels(r, iter > 0, &unk), at);
-                // size the encoding we are actually going to emit: a ";$N" line
-                // may pick a longer or shorter one than the canonical form, and
-                // sizing the wrong one shifts every label after it
-                const size_t pk = (r.altIndex > 0 && (size_t)r.altIndex < v.size())
-                                ? (size_t)r.altIndex : 0;
-                const int len = v.empty() ? 0 : (int)v[pk].size();
-                if (len != r.length) { r.length = len; changed = true; }
+                const std::string text = bodyWithLabels(r, iter > 0, &unk);
+                for (int k = 0; k < r.reps; ++k) {
+                    const std::vector<std::vector<u8>>& v = encodeMemo(text, at + len);
+                    // size the encoding we are actually going to emit: a ";$N" line
+                    // may pick a longer or shorter one than the canonical form, and
+                    // sizing the wrong one shifts every label after it
+                    const size_t pk = (r.altIndex > 0 && (size_t)r.altIndex < v.size())
+                                    ? (size_t)r.altIndex : 0;
+                    len += v.empty() ? 0 : (int)v[pk].size();
+                }
             }
+            if (len != r.length) { r.length = len; changed = true; }
             at += r.length;
         }
         if (!changed) break;
@@ -1565,7 +2176,7 @@ AsmResult assemble(const std::string& src, const AsmOptions& opt) {
     // the final labels, and EQUs from them
     {
         labels.clear();
-        int at = opt.org;
+        int at = base;
         for (Row& r : rows) {
             r.offset = at;
             if (!r.label.empty()) labels[r.label] = at;
@@ -1578,77 +2189,98 @@ AsmResult assemble(const std::string& src, const AsmOptions& opt) {
         AsmLine al;
         al.line = r.line;
         al.offset = (int)res.bytes.size() + opt.org;
+        const int at = (int)res.bytes.size() + base;      // the same place, as the code sees it
+        std::string why;
+        countReps(r, at, &why);
+        if (!r.repsOk) fail(r.line, why);
         if (!r.equName.empty()) {
             if (!r.equDone) {
-                ExprEval ev(r.equExpr, labels, r.offset);
+                ExprEval ev(r.equExpr, labels, r.offset, base);
                 long long v;
                 // it evaluates now only because the names it waits on are
                 // standing in as 0: they wait on it in turn
                 const bool cycle = ev.run(v);
-                res.diags.push_back({ r.line, true, !ev.unknown.empty()
+                fail(r.line, !ev.unknown.empty()
                     ? ("unknown symbol in EQU: " + ev.unknown)
                     : cycle ? ("EQU depends on itself: " + r.equName + " equ " + r.equExpr)
-                            : ("bad EQU value: " + r.equExpr) });
-                res.ok = false;
+                            : ("bad EQU value: " + r.equExpr));
             }
+        } else if (r.isAlign) {
+            res.bytes.insert(res.bytes.end(), (size_t)r.reps, (u8)r.alignFill);
         } else if (r.isDb) {
+            std::vector<u8> one;
             for (const std::string& item : r.dbItems) {
-                ExprEval ev(item, labels, al.offset);
+                std::string s;
+                if (quotedText(item, s)) {
+                    one.insert(one.end(), s.begin(), s.end());
+                    while (one.size() % (size_t)r.unit && !s.empty()) {
+                        if (s.size() % (size_t)r.unit == 0) break;
+                        one.push_back(0); s.push_back(0);     // a string fills whole items
+                    }
+                    continue;
+                }
+                ExprEval ev(item, labels, at, base);
                 long long v = 0;
                 if (!ev.run(v)) {
-                    res.diags.push_back({ r.line, true, !ev.unknown.empty()
+                    static const char* const kName[] = { "", "DB", "DW", "", "DD", "", "", "", "DQ" };
+                    fail(r.line, !ev.unknown.empty()
                         ? ("unknown symbol: " + ev.unknown)
-                        : ("bad " + std::string(r.dbWide ? "DW" : "DB") + " value: " + item) });
-                    res.ok = false;
+                        : ("bad " + std::string(kName[r.unit]) + " value: " + item));
                     v = 0;
                 }
-                res.bytes.push_back((u8)(v & 0xFF));
-                if (r.dbWide) res.bytes.push_back((u8)((v >> 8) & 0xFF));
+                for (int k = 0; k < r.unit; ++k) one.push_back((u8)(((unsigned long long)v >> (8 * k)) & 0xFF));
             }
+            for (int k = 0; k < r.reps; ++k) res.bytes.insert(res.bytes.end(), one.begin(), one.end());
         } else if (!r.body.empty()) {
             std::string unk;
             const std::string text = bodyWithLabels(r, true, &unk);
-            const std::vector<std::vector<u8>>& v = encodeMemo(text, al.offset);
-            if (!v.empty()) {
-                const size_t pick = (r.altIndex > 0 && (size_t)r.altIndex < v.size())
-                                  ? (size_t)r.altIndex : 0;
-                if (r.altIndex >= (int)v.size()) {
-                    // a ";$N" that names an encoding the instruction does not have
-                    res.diags.push_back({ r.line, true, v.size() == 1
-                        ? ("this instruction has only one encoding - ;$" + std::to_string(r.altIndex) +
-                           " can't pick another (write it without the db and ;$)")
-                        : ("this instruction has " + std::to_string(v.size()) + " encodings, ;$0 to ;$" +
-                           std::to_string(v.size() - 1) + " - ;$" + std::to_string(r.altIndex) + " isn't one") });
-                    res.ok = false;
+            for (int rep = 0; rep < std::max(1, r.reps); ++rep) {
+                const int here = (int)res.bytes.size() + base;
+                const std::vector<std::vector<u8>>& v = encodeMemo(text, here);
+                if (!v.empty()) {
+                    if (r.reps == 0) break;
+                    const size_t pick = (r.altIndex > 0 && (size_t)r.altIndex < v.size())
+                                      ? (size_t)r.altIndex : 0;
+                    if (r.altIndex >= (int)v.size() && rep == 0) {
+                        // a ";$N" that names an encoding the instruction does not have
+                        fail(r.line, v.size() == 1
+                            ? ("this instruction has only one encoding - ;$" + std::to_string(r.altIndex) +
+                               " can't pick another (write it without the db and ;$)")
+                            : ("this instruction has " + std::to_string(v.size()) + " encodings, ;$0 to ;$" +
+                               std::to_string(v.size() - 1) + " - ;$" + std::to_string(r.altIndex) + " isn't one"));
+                    }
+                    std::vector<u8> enc = v[pick];
+                    // `int 0x89`, CWEST's smart-check bomb: a real war only knows
+                    // INT 87h, so that is what it assembles to; the place is kept
+                    // for the smart check, which plays a copy with CD 89 there.
+                    if (enc.size() == 2 && enc[0] == 0xCD && enc[1] == 0x89) {
+                        res.smartSites.push_back((int)res.bytes.size() + opt.org);
+                        enc[1] = 0x87;
+                    }
+                    res.bytes.insert(res.bytes.end(), enc.begin(), enc.end());
+                    const std::string w = rep == 0 ? lineWarning(text, enc) : std::string();
+                    if (!w.empty()) { res.diags.push_back({ r.line, false, w }); res.hasWarning = true; }
+                } else {
+                    // Every row is visited exactly once here, so this is the place
+                    // to complain: a line that encodes to nothing used to be
+                    // dropped without a word, shifting everything after it. Say
+                    // which rule it broke rather than only that it failed.
+                    // a word that looks like a missing label is often code for some
+                    // other CPU ("mov eax, 1", "fld st0") -- say that instead
+                    const std::string foreign = unk.empty() ? std::string() : foreignReason(r.body);
+                    fail(r.line, unk.empty() ? explainFailure(text, here)
+                                             : !foreign.empty() ? foreign
+                                             : ("unknown symbol: " + unk + " - not a label, an EQU or a register"));
+                    break;
                 }
-                std::vector<u8> enc = v[pick];
-                // `int 0x89`, CWEST's smart-check bomb: a real war only knows
-                // INT 87h, so that is what it assembles to; the place is kept
-                // for the smart check, which plays a copy with CD 89 there.
-                if (enc.size() == 2 && enc[0] == 0xCD && enc[1] == 0x89) {
-                    res.smartSites.push_back((int)res.bytes.size() + opt.org);
-                    enc[1] = 0x87;
-                }
-                res.bytes.insert(res.bytes.end(), enc.begin(), enc.end());
-                const std::string w = lineWarning(text, enc);
-                if (!w.empty()) { res.diags.push_back({ r.line, false, w }); res.hasWarning = true; }
-            } else {
-                // Every row is visited exactly once here, so this is the place
-                // to complain: a line that encodes to nothing used to be
-                // dropped without a word, shifting everything after it. Say
-                // which rule it broke rather than only that it failed.
-                // a word that looks like a missing label is often code for some
-                // other CPU ("mov eax, 1", "fld st0") -- say that instead
-                const std::string foreign = unk.empty() ? std::string() : foreignReason(r.body);
-                res.diags.push_back({ r.line, true,
-                                      unk.empty() ? explainFailure(text, al.offset)
-                                                  : !foreign.empty() ? foreign
-                                                  : ("unknown symbol: " + unk + " - not a label, an EQU or a register") });
-                res.ok = false;
             }
         }
         al.length = (int)res.bytes.size() + opt.org - al.offset;
-        res.lines.push_back(al);
+        // what a macro or a %rep wrote out is one stretch of its source line
+        if (!res.lines.empty() && res.lines.back().line == al.line &&
+            res.lines.back().offset + res.lines.back().length == al.offset)
+            res.lines.back().length += al.length;
+        else res.lines.push_back(al);
     }
     for (const Row& r : rows)
         if (!r.equName.empty()) {

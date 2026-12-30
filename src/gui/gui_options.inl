@@ -1,277 +1,9 @@
 // =============================================================================
-//  gui_options.inl -- options window, the open-folder flow, and zombies
+//  gui_options.inl -- options window
 //
 //  Included once from main.cpp, after the editor helpers so it can assemble and
 //  disassemble while it walks a folder.
 // =============================================================================
-// The folder flow lives in gui_workspace.inl now (included from main.cpp).
-// -----------------------------------------------------------------------------
-// Zombie section of the groups bar
-// -----------------------------------------------------------------------------
-static float g_ZombieDragAcc = 0.0f;   // pixels banked while dragging a speed pill
-
-// The cycles a zombie really gets per turn: its speed, twice over when it is
-// heavy (the engine doubles a ZOMBIE_H's speed -- see War's zombie turn).
-static int ZombieCycles(const Zombie& z) { return z.speed * (z.heavy ? 2 : 1); }
-
-// One zombie as a single chip, for the collapsed groups strip. Zombies have no
-// second survivor, so the row is one chip wide with the same gestures.
-static void ZombieChip(int zi, float size)
-{
-    AppState& S = g_App;
-    if (zi < 0 || zi >= (int)S.zombies.size()) return;
-    Zombie& z = S.zombies[zi];
-    Ref ref; ref.player = kZombiePlayer; ref.slot = zi;
-
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImGui::PushID(4000 + zi);
-    BtnState b = BareButton("##zchip", ImVec2(size, size));
-
-    bool clicked = b.clicked;
-    if (CheckLongPress(clicked)) ToggleRefEnabled(ref);
-
-    const bool selected = IsSelected(ref);
-    ImU32 bg, fg, border = 0;
-    if (!z.sv.enabled)      { bg = HexU(Col::Bg2, 0.7f); fg = HexU(Col::TextDim); border = HexU(z.tint, selected ? 0.95f : 0.55f); }
-    else if (selected)      { bg = HexU(b.held ? Col::Bg4 : (b.hovered ? Col::Bg3 : Col::Bg2));
-                              fg = HexU(z.tint); border = HexU(z.tint, 0.95f); }
-    else                    { bg = HexU(z.tint, b.hovered ? 1.0f : 0.85f); fg = HexU(Col::Bg0); }
-
-    const float r = 6.0f * g_Scale;
-    dl->AddRectFilled(b.mn, b.mx, bg, r);
-    if (border) dl->AddRect(b.mn, b.mx, border, r, 0, 1.4f);
-    const char* lbl = z.heavy ? "H" : "Z";
-    const ImVec2 ts = ImGui::CalcTextSize(lbl);
-    dl->AddText(ImVec2((b.mn.x + b.mx.x - ts.x) * 0.5f, (b.mn.y + b.mx.y - ts.y) * 0.5f), fg, lbl);
-    DrawLongPressHint(b.mn, b.mx);
-
-    if (b.hovered) ImGui::SetTooltip("%s  x%d%s  -  %s", z.name.c_str(), ZombieCycles(z),
-                                     z.heavy ? "  (heavy)" : "", z.sv.enabled ? "active" : "not active");
-    if (clicked) HandleRowClick(ref, true);
-    ImGui::PopID();
-}
-
-static void DrawZombieSection()
-{
-    AppState& S = g_App;
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-
-    ImGui::Dummy(ImVec2(0, 10 * g_Scale));
-    const ImVec2 sectionTop = ImGui::GetCursorScreenPos();
-
-    // --- header ------------------------------------------------------------
-    {
-        const ImVec2 o = ImGui::GetCursorScreenPos();
-        const float  w = ImGui::GetContentRegionAvail().x;
-        const float  bs = 22.0f * g_Scale;
-        const float  h = bs + 12 * g_Scale;
-        dl->AddLine(ImVec2(o.x, o.y), ImVec2(o.x + w, o.y), HexU(Col::Line));
-        const ImVec2 ts = ImGui::CalcTextSize("Zombies");
-        dl->AddText(ImVec2(o.x + 4 * g_Scale, o.y + (h - ts.y) * 0.5f + 2 * g_Scale), HexU(Col::Text), "Zombies");
-        {
-            int active = 0;
-            for (const Zombie& z : S.zombies) if (z.sv.enabled) active++;
-            char n[24];
-            if (active == (int)S.zombies.size()) snprintf(n, sizeof(n), "%d", (int)S.zombies.size());
-            else                                  snprintf(n, sizeof(n), "%d/%d", active, (int)S.zombies.size());
-            ImGui::PushFont(NULL, ImGui::GetFontSize() * 0.82f);
-            const ImVec2 ns = ImGui::CalcTextSize(n);
-            const float ph = ns.y + 4 * g_Scale, pw = ImMax(ph, ns.x + 10 * g_Scale);
-            const ImVec2 pmn(o.x + 4 * g_Scale + ts.x + 7 * g_Scale, o.y + (h - ph) * 0.5f + 2 * g_Scale);
-            dl->AddRectFilled(pmn, ImVec2(pmn.x + pw, pmn.y + ph), HexU(Col::Bg3), ph * 0.5f);
-            dl->AddText(ImVec2(pmn.x + (pw - ns.x) * 0.5f, pmn.y + 2 * g_Scale), HexU(Col::TextDim), n);
-            ImGui::PopFont();
-        }
-
-        // new zombie
-        ImGui::SetCursorScreenPos(ImVec2(o.x + w - bs, o.y + (h - bs) * 0.5f + 2 * g_Scale));
-        BtnState b = BareButton("##znew", ImVec2(bs, bs));
-        dl->AddRectFilled(b.mn, b.mx, HexU(b.held ? Col::Bg4 : b.hovered ? Col::Bg3 : Col::Bg2), 6 * g_Scale);
-        DrawGlyphPlus(dl, ImVec2((b.mn.x + b.mx.x) * 0.5f, (b.mn.y + b.mx.y) * 0.5f), 4.5f * g_Scale,
-                      HexU(b.hovered ? Col::Text : Col::TextDim));
-        if (b.hovered) ImGui::SetTooltip("New zombie\nZombie files you paste or drop here land in zombies too");
-        if (b.clicked) QueueWsOp(WsOp::NewZombie);
-
-        ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + h + 4 * g_Scale));
-    }
-
-    // the zombies deleted a moment ago, by where they were
-    std::vector<GhostRef> ghosts;
-    for (size_t bi = 0; bi < g_Trash.size(); bi++)
-    {
-        const float a = GhostAlpha(g_Trash[bi]);
-        if (a <= 0.0f) continue;
-        for (const GhostRow& g : g_Trash[bi].ghosts)
-            if (g.kind == 2) ghosts.push_back(GhostRef{ &g, a, bi + 1 == g_Trash.size() });
-    }
-    const float rowH = 28.0f * g_Scale;
-
-    if (S.zombies.empty() && ghosts.empty())
-    {
-        ImGui::PushStyleColor(ImGuiCol_Text, Hex(Col::TextDim));
-        ImGui::TextWrapped("None yet.");
-        ImGui::PopStyleColor();
-    }
-
-    // --- rows --------------------------------------------------------------
-    for (int zi = 0; zi < (int)S.zombies.size(); zi++)
-    {
-        for (const GhostRef& g : ghosts) if (g.row->pos == zi) DrawGhostRow(*g.row, g.alpha, g.newest, rowH);
-        Zombie& z = S.zombies[zi];
-        Ref ref; ref.player = kZombiePlayer; ref.slot = zi;
-
-        ImGui::PushID(2000 + zi);
-        const float avail = ImGui::GetContentRegionAvail().x;
-        const ImVec2 rowStart = ImGui::GetCursorScreenPos();
-
-        const bool selected = IsSelected(ref);
-        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0, 0, 0, 0));
-        bool clicked = ImGui::Selectable("##zrow", selected, ImGuiSelectableFlags_AllowOverlap,
-                                         ImVec2(avail, rowH));
-        ImGui::PopStyleColor(3);
-        const ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
-        const bool rowHovered = ImGui::IsItemHovered(), rowHeld = ImGui::IsItemActive();
-        if (CheckLongPress(clicked)) ToggleRefEnabled(ref);
-        if (selected)
-        {
-            dl->AddRectFilled(mn, mx, HexU(Col::Accent, rowHovered ? 0.20f : 0.15f), 7 * g_Scale);
-            dl->AddRect(mn, mx, HexU(Col::Accent, 0.35f), 7 * g_Scale, 0, 1.0f);
-        }
-        else if (rowHovered || rowHeld)
-            dl->AddRectFilled(mn, mx, HexU(rowHeld ? Col::Bg3 : Col::Bg2), 7 * g_Scale);
-        DrawLongPressHint(mn, mx);
-        const bool renaming = RenamingRef(ref);
-
-        // Attached here, not further down: BeginPopupContextItem hangs off
-        // whatever item was submitted last, and below this point that is the
-        // speed pill rather than the row.
-        if (ImGui::BeginPopupContextItem("##zctx"))
-        {
-            if (MultiSelected(ref)) SharedContextMenu(ref);
-            else
-            {
-                ImGui::TextDisabled("%s", z.name.c_str());
-                ImGui::Separator();
-                if (ImGui::MenuItem("Rename", "F2")) BeginInlineRename(ref);
-                float zc[3] = { ((z.tint >> 16) & 0xFF) / 255.0f,
-                                ((z.tint >>  8) & 0xFF) / 255.0f,
-                                ( z.tint        & 0xFF) / 255.0f };
-                if (ImGui::ColorEdit3("Colour", zc,
-                                      ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_PickerHueWheel))
-                    z.tint = ((unsigned)(zc[0] * 255.0f + 0.5f) << 16) |
-                             ((unsigned)(zc[1] * 255.0f + 0.5f) <<  8) |
-                              (unsigned)(zc[2] * 255.0f + 0.5f);
-                ImGui::Separator();
-                ImGui::MenuItem("Heavy (double speed)", NULL, &z.heavy);
-                if (ImGui::MenuItem("Active", "Ctrl+Q", z.sv.enabled)) ToggleRefEnabled(ref);
-                if (ImGui::MenuItem("Export...")) ExportOpen(ExportKeysFor(ref));
-                if (ImGui::MenuItem("Reveal in Explorer"))
-                    RevealInExplorer(PathExists(z.sv.binPath) ? z.sv.binPath : z.sv.asmPath);
-                ImGui::Separator();
-                if (ImGui::MenuItem("Delete", "Del")) QueueDelete(std::vector<RefKey>(1, KeyOfRef(ref)));
-            }
-            ImGui::EndPopup();
-        }
-
-        // Speed reads as a small pill rather than a framed slider -- a 24px row
-        // has no room for one, and drag-to-change is the same gesture anyway.
-        // It shows what the zombie really gets: a heavy x2 is x4.
-        char sp[8];
-        snprintf(sp, sizeof(sp), "x%d", ZombieCycles(z));
-        const float pillW = ImMax(ImGui::CalcTextSize("x16").x + 12 * g_Scale, 26.0f * g_Scale);
-        const float pillH = ImGui::GetTextLineHeight() + 4 * g_Scale;
-
-        const float av = 18.0f * g_Scale;
-        const ImVec2 amn(mn.x + 6 * g_Scale, mn.y + (rowH - av) * 0.5f), amx(amn.x + av, amn.y + av);
-        const ImVec2 nsz = ImGui::CalcTextSize(z.name.c_str());
-        const float tx = amx.x + 9 * g_Scale, tyy = mn.y + (rowH - nsz.y) * 0.5f;
-        if (!renaming)
-        {
-            dl->PushClipRect(mn, ImVec2(mx.x - pillW - 12 * g_Scale, mx.y), true);
-            dl->AddText(ImVec2(tx, tyy), z.sv.enabled ? HexU(Col::Text) : HexU(Col::TextDim), z.name.c_str());
-            dl->PopClipRect();
-        }
-
-        if (rowHovered && !ImGui::IsAnyItemActive())
-            ImGui::SetTooltip("%s%s - %s\n\nClick: open in the editor\nClick the square or hold the row: %s\n"
-                              "F2: rename   Del: delete   right-click: colour, heavy",
-                              z.name.c_str(), z.heavy ? "  (heavy - double speed)" : "",
-                              z.sv.enabled ? "active" : "not active",
-                              z.sv.enabled ? "take it out" : "make it active");
-
-        // avatar, like a group's: solid when active, an outline when not, and
-        // a click on it is the switch
-        {
-            ImGui::SetCursorScreenPos(amn);
-            BtnState ab = BareButton("##zavatar", ImVec2(av, av));
-            if (z.sv.enabled) dl->AddRectFilled(amn, amx, HexU(z.tint, ab.hovered ? 1.0f : 0.92f), 5 * g_Scale);
-            else
-            {
-                dl->AddRectFilled(amn, amx, HexU(ab.hovered ? Col::Bg3 : Col::Bg2), 5 * g_Scale);
-                dl->AddRect(amn, amx, HexU(z.tint, ab.hovered ? 0.9f : 0.6f), 5 * g_Scale, 0, 1.5f);
-            }
-            const char* zl = z.heavy ? "H" : "Z";
-            const ImVec2 zs = ImGui::CalcTextSize(zl);
-            dl->AddText(ImVec2((amn.x + amx.x - zs.x) * 0.5f, (amn.y + amx.y - zs.y) * 0.5f),
-                        z.sv.enabled ? HexU(Col::Bg0, 0.9f) : HexU(z.tint, 0.85f), zl);
-            if (ab.hovered)
-                ImGui::SetTooltip(z.sv.enabled ? "Active - in every war\nClick: take it out"
-                                               : "Not active - sits out\nClick: make it active");
-            if (ab.clicked) ToggleRefEnabled(ref);
-        }
-
-        if (renaming) InlineRenameField(ImVec2(tx - 4 * g_Scale, mn.y), ImVec2(mx.x - pillW - 12 * g_Scale, mx.y));
-
-        // submitted after the row so it wins the click
-        ImGui::SetCursorScreenPos(ImVec2(mx.x - pillW - 4 * g_Scale, mn.y + (rowH - pillH) * 0.5f));
-        BtnState pb = BareButton("##zsp", ImVec2(pillW, pillH));
-        dl->AddRectFilled(pb.mn, pb.mx, HexU(z.heavy ? Col::Warn : Col::Bg3, pb.hovered ? 0.9f : 0.6f),
-                          pillH * 0.5f);
-        const ImVec2 psz = ImGui::CalcTextSize(sp);
-        dl->AddText(ImVec2((pb.mn.x + pb.mx.x - psz.x) * 0.5f, (pb.mn.y + pb.mx.y - psz.y) * 0.5f),
-                    HexU(z.heavy ? Col::Bg0 : Col::Text), sp);
-        if (ImGui::IsItemActive())
-        {
-            g_ZombieDragAcc += ImGui::GetIO().MouseDelta.x;
-            const float stepPx = 8.0f * g_Scale;
-            while (g_ZombieDragAcc >=  stepPx) { z.speed = ImMin(8, z.speed + 1); g_ZombieDragAcc -= stepPx; }
-            while (g_ZombieDragAcc <= -stepPx) { z.speed = ImMax(1, z.speed - 1); g_ZombieDragAcc += stepPx; }
-        }
-        else if (ImGui::IsItemDeactivated()) g_ZombieDragAcc = 0.0f;
-        if (pb.hovered)
-        {
-            if (z.heavy)
-                ImGui::SetTooltip("Cycles this zombie gets per turn: %d\n(x%d, doubled because it is heavy)\n\n"
-                                  "Drag sideways to change", ZombieCycles(z), z.speed);
-            else
-                ImGui::SetTooltip("Cycles this zombie gets per turn: %d\n\nDrag sideways to change", z.speed);
-        }
-
-        if (clicked && !renaming)
-        {
-            HandleRowClick(ref, true);
-            g_GroupsFocus = true;
-            // zombies are warriors like any other, so the inspector follows too
-            if (S.game.ready())
-                for (int k = 0; k < S.game.numWarriors(); k++)
-                    if (S.game.replay().warriorName[(size_t)k] == z.name)
-                    { S.inspectWarrior = k; S.status = "Inspecting " + z.name; break; }
-        }
-        ImGui::PopID();
-        ImGui::SetCursorScreenPos(ImVec2(rowStart.x, mx.y + 3 * g_Scale));
-    }
-    for (const GhostRef& g : ghosts) if (g.row->pos >= (int)S.zombies.size()) DrawGhostRow(*g.row, g.alpha, g.newest, rowH);
-    ImGui::Dummy(ImVec2(0.0f, 0.0f));
-
-    // files dropped on this part of the list are zombies
-    const ImVec2 end = ImGui::GetCursorScreenPos();
-    AddDropZone(sectionTop, ImVec2(sectionTop.x + ImGui::GetContentRegionAvail().x + 8 * g_Scale,
-                                   ImMax(end.y, ImGui::GetWindowPos().y + ImGui::GetWindowHeight())),
-                std::string(), true);
-}
-
 // -----------------------------------------------------------------------------
 // Helpers the options window and the open-folder flow share
 // -----------------------------------------------------------------------------
@@ -662,70 +394,6 @@ static void PaletteEditor()
     if (edited) { g_App.themeIndex = kThemeCount; g_OptThemeAction = -1; }
 }
 
-// The segment:register pairs as a grid of pills, one row per segment the way
-// they are usually read: CS:IP / DS:AX..DX / DS:SI DI ES:SI DI / SS:BP SP.
-static bool PointerPill(int i, float w)
-{
-    AppState& S = g_App;
-    const bool on = (S.hlMask & (1u << i)) != 0;
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float h = ImGui::GetFrameHeight();
-    ImGui::PushID(i);
-    const BtnState b = BareButton("##pp", ImVec2(w, h));
-    ImGui::PopID();
-    const float r = h * 0.5f;
-    if (on)             dl->AddRectFilled(b.mn, b.mx, HexU(S.hlColor, b.hovered ? 1.0f : 0.9f), r);
-    else                dl->AddRectFilled(b.mn, b.mx, HexU(b.hovered ? Col::Bg3 : Col::Bg2), r);
-    if (!on)            dl->AddRect(b.mn, b.mx, HexU(Col::Line), r);
-    const char* n = kPointerPairs[i].name;
-    const ImVec2 ts = ImGui::CalcTextSize(n);
-    if (g_App.fontMono) ImGui::PushFont(g_App.fontMono, 0.0f);
-    const ImVec2 ms = ImGui::CalcTextSize(n);
-    dl->AddText(ImVec2((b.mn.x + b.mx.x - ms.x) * 0.5f, (b.mn.y + b.mx.y - ms.y) * 0.5f),
-                HexU(on ? Col::Bg0 : Col::TextDim), n);
-    if (g_App.fontMono) ImGui::PopFont();
-    (void)ts;
-    if (b.clicked) S.hlMask ^= (1u << i);
-    return b.clicked;
-}
-
-static void PointerPairPicker()
-{
-    AppState& S = g_App;
-    static const int rows[][4] = {
-        { 0, -1, -1, -1 },
-        { 1,  2,  3,  4 },
-        { 5,  6,  7,  8 },
-        { 9, 10, -1, -1 },
-    };
-    static const char* rowName[] = { "Code", "Data", "Index", "Stack" };
-    const float gap = 8 * g_Scale;
-    const float capW = 64 * g_Scale;
-    const float pillW = ImClamp((ImGui::GetContentRegionAvail().x - capW - gap * 3.0f) / 4.0f,
-                                70 * g_Scale, 110 * g_Scale);
-    for (int r = 0; r < 4; r++)
-    {
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(Hex(Col::TextDim), "%s", rowName[r]);
-        float x = ImGui::GetCursorPosX() + capW;
-        for (int c = 0; c < 4; c++)
-        {
-            if (rows[r][c] < 0) break;
-            ImGui::SameLine(x);
-            PointerPill(rows[r][c], pillW);
-            x += pillW + gap;
-        }
-    }
-    ImGui::Dummy(ImVec2(0, 2 * g_Scale));
-    if (ImGui::SmallButton("All"))  S.hlMask = (1u << kPointerPairCount) - 1u;
-    ImGui::SameLine();
-    if (ImGui::SmallButton("None")) S.hlMask = 0;
-    ImGui::SameLine(0, 12 * g_Scale);
-    int n = 0;
-    for (int i = 0; i < kPointerPairCount; i++) if (S.hlMask & (1u << i)) n++;
-    ImGui::TextColored(Hex(Col::TextDim), n ? "%d shown" : "nothing shown", n);
-}
-
 // The little drawing beside each section's name in the rail.
 static void OptRailIcon(ImDrawList* dl, int which, const ImVec2& c, float s, ImU32 col)
 {
@@ -1028,15 +696,17 @@ static void DrawOptionsWindow()
         ImGui::BeginDisabled(!HasWorkspace());
         if (OptAction("New group", "Create", "Two survivors from the template, in the selected folder."))
             QueueWsOp(WsOp::NewGroup, TargetFolder());
-        if (OptAction("New zombie", "Create")) QueueWsOp(WsOp::NewZombie);
+        if (OptAction("New zombie", "Create", "One file, in the selected folder. In every war, never scored."))
+            QueueWsOp(WsOp::NewZombie, TargetFolder());
         ImGui::EndDisabled();
         OptCardEnd();
 
         OptCard("FOLDERS OF GROUPS");
         OptNote("A folder is a directory, the same one under survivors and under assembly, and "
                 "folders go inside folders as deep as you like. Drag groups or folders onto a "
-                "folder to move them in, or onto empty space to bring them to the top. F2 renames, "
-                "Delete deletes (Ctrl+Z brings it back), Ctrl+A selects everything.");
+                "folder to move them in, or onto empty space to bring them to the top; Ctrl+X and "
+                "Ctrl+V do the same. F2 renames, Delete deletes, Ctrl+A selects everything, and "
+                "Ctrl+Z takes back whatever was done to the files -- a deletion, a move, a new name.");
         g_OptRows = 1;
         ImGui::BeginDisabled(!HasWorkspace());
         if (OptAction("New folder", "Create", "Inside the selected folder."))
@@ -1052,7 +722,7 @@ static void DrawOptionsWindow()
         {
             static const char* kSort[] = { "Ask", "Always sort" };
             OptSegmented("Warriors loose in a folder you open", &S.folderSortMode, kSort, 2,
-                         "A workspace keeps them in assembly, survivors and zombies. Sorting moves them "
+                         "A workspace keeps them in assembly and survivors. Sorting moves them "
                          "there; nothing is moved without this.");
         }
         OptCardEnd();
@@ -1125,11 +795,17 @@ static void DrawOptionsWindow()
         OptToggle("Mark them on the timeline", &S.breakOnTimeline);
         OptCardEnd();
 
-        OptCard("POINTERS IN THE ARENA");
-        OptNote("Rings the arena cell the inspected survivor's segment:register pairs point at, "
-                "tagged with the pair once the arena is zoomed in. Pick any of them.");
+        OptCard("LOOKUP TABLE");
+        OptNote("Expressions worked out for the inspected survivor as the war plays -- the same table "
+                "is under its registers. One in brackets, like [BX+SI] or [ES:DI], is a pointer: the "
+                "byte it points at is ringed in the arena, the stack, the shared page and the code. "
+                "Anything else, like AX*2, is shown as a number.");
         ImGui::Dummy(ImVec2(0, 4 * g_Scale));
-        PointerPairPicker();
+        {
+            int wi = S.inspectWarrior;
+            if (S.game.ready() && (wi < 0 || wi >= S.game.numWarriors())) wi = S.game.player().actingWarrior();
+            DrawLookupTable(S.game, wi, 0);
+        }
         g_OptRows = 1;
         OptColour("Ring colour", &S.hlColor);
         OptCardEnd();
@@ -1328,9 +1004,9 @@ static void DrawOptionsWindow()
                 { "Ctrl+Q",       "make the selection active / take it out" },
                 { "F2",           "rename the selected group, folder or zombie" },
                 { "Ctrl+A",       "select every row of the groups bar" },
-                { "Ctrl+C / V",   "copy the selection's files / paste files in" },
+                { "Ctrl+X / C / V", "cut / copy the selection's files, paste them into the selected folder" },
                 { "Delete",       "delete the selection (to the Recycle Bin)" },
-                { "Ctrl+Z",       "bring back what was deleted (groups bar)" },
+                { "Ctrl+Z / Y",   "undo / redo in the groups bar: deleting, moving, renaming, making, pasting" },
                 { "F5",           "play or pause" },
                 { "Ctrl+F5",      "new war (re-precompute)" },
                 { "Shift+F5",     "rewind" },

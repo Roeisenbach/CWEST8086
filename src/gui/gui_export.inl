@@ -17,9 +17,10 @@
 struct ExportItem
 {
     std::string name;                  // file stem, e.g. "Phoenix1"
-    std::string folder;                // the group's folder ("" at the top); zombies: "zombies"
+    std::string folder;                // the group's or zombie's folder ("" at the top)
     std::string code;                  // the source as it stands, or the listing of a binary
     std::vector<unsigned char> bin;
+    bool        zombie = false;
     bool        assembles = true;
     bool        listingOnly = false;   // no source of its own: its .asm is the disassembly
     int         int89 = 0;             // int 0x89 places
@@ -67,12 +68,13 @@ static int ExportCountBrk(const std::string& code)
 }
 
 static void ExportAdd(std::vector<ExportItem>& out, std::set<const Survivor*>& seen, const Survivor& sv,
-                      const std::string& folder)
+                      const std::string& folder, bool zombie = false)
 {
     if (!sv.present || !seen.insert(&sv).second) return;
     ExportItem it;
     it.name = sv.name;
     it.folder = folder;
+    it.zombie = zombie;
     it.code = sv.code;
     it.bin = sv.bin;
     it.assembles = sv.asmOk && !sv.bin.empty();
@@ -99,12 +101,16 @@ static void ExportCollect()
     for (const RefKey& k : E.keys)
     {
         if (k.kind == 2)
+        {
             for (int p : GroupsUnder(k.folder)) addGroup(p, -1);
+            for (int z : ZombiesUnder(k.folder))
+                ExportAdd(E.items, seen, g_App.zombies[(size_t)z].sv, g_App.zombies[(size_t)z].folder, true);
+        }
         else if (k.kind == 1)
         {
             const Ref r = RefOfKey(k);
             if (r.slot >= 0 && r.slot < (int)g_App.zombies.size())
-                ExportAdd(E.items, seen, g_App.zombies[(size_t)r.slot].sv, "zombies");
+                ExportAdd(E.items, seen, g_App.zombies[(size_t)r.slot].sv, g_App.zombies[(size_t)r.slot].folder, true);
         }
         else if (k.kind == 0)
         {
@@ -215,7 +221,7 @@ static void DrawExportWindow()
             S.exportKeepFolders = atoi(a.c_str() + b2 + 1) != 0;
             E.keys.clear();
             for (const Player& pl : S.players) { RefKey k; k.kind = 0; k.folder = pl.folder; k.name = pl.name; E.keys.push_back(k); }
-            for (const Zombie& z : S.zombies) { RefKey k; k.kind = 1; k.name = z.sv.name; E.keys.push_back(k); }
+            for (const Zombie& z : S.zombies) { RefKey k; k.kind = 1; k.folder = z.folder; k.name = z.sv.name; k.slot = z.legacy ? 1 : 0; E.keys.push_back(k); }
             ExportCollect();
             std::string rep;
             for (const ExportItem& it : E.items)
@@ -238,7 +244,7 @@ static void DrawExportWindow()
     {
         std::vector<RefKey> all;
         for (const Player& pl : S.players) { RefKey k; k.kind = 0; k.folder = pl.folder; k.name = pl.name; all.push_back(k); }
-        for (const Zombie& z : S.zombies) { RefKey k; k.kind = 1; k.name = z.sv.name; all.push_back(k); }
+        for (const Zombie& z : S.zombies) { RefKey k; k.kind = 1; k.folder = z.folder; k.name = z.sv.name; k.slot = z.legacy ? 1 : 0; all.push_back(k); }
         ExportOpen(all);
     }
 #endif
@@ -260,7 +266,7 @@ static void DrawExportWindow()
         std::set<std::string> g;
         for (const ExportItem& it : E.items)
         {
-            if (it.folder == "zombies") zombies++;
+            if (it.zombie) zombies++;
             else g.insert(ToLower(it.folder) + "|" + it.name.substr(0, it.name.size() > 1 ? it.name.size() - 1 : 0));
         }
         groups = (int)g.size();

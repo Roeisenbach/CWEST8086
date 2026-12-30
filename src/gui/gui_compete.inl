@@ -411,7 +411,7 @@ static void CompetitionRunFolderSpec()
         {
             if (!zb.runnable()) continue;
             cw::WarriorData wd;
-            wd.name = zb.name.empty() ? zb.sv.name : zb.name;
+            wd.name = ZombieWarName(zb);
             wd.code.assign(zb.sv.bin.begin(), zb.sv.bin.end());
             wd.type  = zb.heavy ? cw::WarriorType::ZOMBIE_H : cw::WarriorType::ZOMBIE;
             wd.speed = zb.speed;
@@ -490,8 +490,15 @@ static void CompetitionStart()
     {
         if (!NetServerUp())
         {
-            S.status = "Press Listen first so other machines can join";
-            return;
+            // Run on its own starts the server too; machines can join while it plays
+            std::string why;
+            if (!NetServerStart(S.compNetPort, why))
+            {
+                g_CompNetNote = why;
+                S.status = "The server did not start: " + why;
+                return;
+            }
+            g_CompNetNote.clear();
         }
         CompetitionOptionsFromApp(opt);
         g_NetPacks.clear();
@@ -1080,7 +1087,7 @@ static void SeedSearchStart()
         {
             if (!zb.runnable()) continue;
             cw::WarriorData wd;
-            wd.name = zb.name.empty() ? zb.sv.name : zb.name;
+            wd.name = ZombieWarName(zb);
             wd.code.assign(zb.sv.bin.begin(), zb.sv.bin.end());
             wd.type  = zb.heavy ? cw::WarriorType::ZOMBIE_H : cw::WarriorType::ZOMBIE;
             wd.speed = zb.speed;
@@ -1579,21 +1586,38 @@ static void DrawLeaderboardPanel()
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("Who may join is set under Options > Competition > Shared tournaments%s",
                                       up ? "\n(a change there counts from the next Listen)" : "");
-                if (!up && who == NET_PASSWORD && !S.compNetPassword[0])
+                static bool typing = false;          // the field stays while it is being typed into
+                if (!up && who == NET_PASSWORD && (!S.compNetPassword[0] || typing))
                 {
                     ImGui::SameLine(0, 8 * g_Scale);
-                    ImGui::TextColored(Hex(Col::Warn), "-- no password set yet");
+                    ImGui::SetNextItemWidth(130 * g_Scale);
+                    ImGui::InputTextWithHint("##listenpw", "set a password first", S.compNetPassword,
+                                             sizeof(S.compNetPassword), ImGuiInputTextFlags_Password);
+                    typing = ImGui::IsItemActive();
                 }
+                else typing = false;
             }
 
             if (up)
             {
                 // the address, or where the tunnel is
                 const std::string url = NetTunnelUrl();
-                if (!url.empty())
+                const bool alive = g_Tunnel.running.load();
+                const int name = NetTunnelNameState();
+                if (alive && !url.empty() && name == NAME_WAITING)
                 {
                     ImGui::AlignTextToFramePadding();
-                    ImGui::TextColored(Hex(Col::TextDim), "joiners paste");
+                    ImGui::TextColored(Hex(Col::Accent2), "waiting for Cloudflare to publish the address... %.0fs",
+                                       AppNow() - g_Tunnel.startedAt);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("The tunnel is up as\n  %s\nbut that name does not exist on the internet yet, so nobody can join.\n"
+                                          "It usually takes seconds; when Cloudflare is busy, 15 minutes or more.\n\n"
+                                          "Leave it listening: starting again gets a new address and a new wait.", url.c_str());
+                }
+                else if (alive && !url.empty())
+                {
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextColored(Hex(Col::TextDim), name == NAME_LIVE ? "joiners paste" : "joiners paste (not checked)");
                     ImGui::SameLine();
                     ImGui::TextColored(Hex(Col::Accent), "%s", url.c_str());
                     ImGui::SameLine(0, 6 * g_Scale);
@@ -1603,7 +1627,7 @@ static void DrawLeaderboardPanel()
                         S.status = "Copied the tournament's address";
                     }
                 }
-                else if (g_Tunnel.running.load())
+                else if (alive)
                 {
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextColored(Hex(Col::TextDim), "starting the tunnel... %.0fs", AppNow() - g_Tunnel.startedAt);

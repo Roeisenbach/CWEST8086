@@ -504,7 +504,7 @@ static void SmartCheckStart(const Player& subject)
     {
         if (!zb.runnable()) continue;
         cw::WarriorData wd;
-        wd.name = zb.name.empty() ? zb.sv.name : zb.name;
+        wd.name = ZombieWarName(zb);
         wd.code.assign(zb.sv.bin.begin(), zb.sv.bin.end());
         wd.type  = zb.heavy ? cw::WarriorType::ZOMBIE_H : cw::WarriorType::ZOMBIE;
         wd.speed = zb.speed;

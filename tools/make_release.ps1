@@ -20,8 +20,10 @@ if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
 
 # version from the resource script, so the zip and the exe always agree
 $rc = Get-Content (Join-Path $root 'assets\app.rc') -Raw
-if ($rc -notmatch 'VALUE "ProductVersion",\s*"(\d+)\.(\d+)\.(\d+)') { throw 'no ProductVersion in assets/app.rc' }
-$version = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+if ($rc -notmatch 'VALUE "ProductVersion",\s*"(\d+(?:\.\d+)+)"') { throw 'no ProductVersion in assets/app.rc' }
+$version = $Matches[1]
+if ($rc -notmatch '(?m)^PRODUCTVERSION\s+(\d+),(\d+),(\d+),(\d+)') { throw 'no PRODUCTVERSION in assets/app.rc' }
+$fileVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$($Matches[4])"
 $name    = 'CWEST8086'
 $objDir  = Join-Path $root 'build\release'
 $outDir  = Join-Path $root "release\$name"
@@ -165,7 +167,7 @@ if (-not $makensis) {
 if ($makensis) {
     if (Test-Path $setup) { Remove-Item -Force $setup }
     Write-Host "  building the installer"
-    & $makensis /V2 "/DVERSION=$version" "/DSRC=$outDir" "/DOUTFILE=$setup" (Join-Path $PSScriptRoot 'installer.nsi')
+    & $makensis /V2 "/DVERSION=$version" "/DFILEVER=$fileVersion" "/DSRC=$outDir" "/DOUTFILE=$setup" (Join-Path $PSScriptRoot 'installer.nsi')
     if ($LASTEXITCODE -ne 0) { throw 'installer build failed' }
     Write-Host ("== {0}  ({1:N1} MB)" -f $setup, ((Get-Item $setup).Length / 1MB))
 } else {

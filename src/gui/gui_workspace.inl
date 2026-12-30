@@ -3,16 +3,20 @@
 //
 //  Like an editor's open folder. Nothing works without one: every group,
 //  zombie and folder of groups is a file or a directory inside it, and every
-//  change made in the app is a change on disk.
+//  change made in the app is a change on disk -- which Ctrl+Z takes back.
 //
 //    <workspace>\assembly\<folder...>\<name>1.asm   source -- what the editor edits
 //    <workspace>\survivors\<folder...>\<name>1      machine code -- what fights
-//    <workspace>\zombies\<name>  (+ <name>.asm)     zombies, never in folders
 //    <workspace>\.cwest\workspace.ini               which groups are active, their
-//                                                   colours, which folders are shut
+//                                                   colours, which files are zombies
 //
 //  A folder of groups is a directory under both trees, nested as deep as you
-//  like. The workspace is watched, so files added, removed or edited outside the
+//  like. A zombie is a file like a survivor's, in the same folders: one whose
+//  name starts with "zom", or one the state file says is one. (A zombies
+//  directory from before 1.01, or from the reference engine, is still read; its
+//  zombies show at the top and keep their files there until they are moved.)
+//
+//  The workspace is watched, so files added, removed or edited outside the
 //  app (in Explorer, by another editor) show up on their own.
 //
 //  Included by main.cpp after the editor plumbing and FindOrCreatePlayer.
@@ -188,6 +192,9 @@ static bool SendToRecycleBin(const std::vector<std::string>& paths, HWND owner =
     op.wFunc  = FO_DELETE;
     op.pFrom  = list.c_str();
     op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+#ifdef CWEST_TEST_HOOKS
+    op.fFlags &= ~FOF_ALLOWUNDO;       // test files are not worth a place in anybody's Recycle Bin
+#endif
     const int rc = SHFileOperationA(&op);
     return rc == 0 && !op.fAnyOperationsAborted;
 }
@@ -385,7 +392,22 @@ static std::string BinPathFor(const std::string& folder, const std::string& stem
     return JoinPath(TreeDir(kSurvDir, folder), stem);
 }
 
-static std::string ZombieDir() { return JoinPath(WsRoot(), kZombDir); }
+static std::string ZombieDir() { return JoinPath(WsRoot(), kZombDir); }   // the old place (see the top)
+
+static std::string ZombieAsmPath(const std::string& folder, const std::string& stem, bool legacy)
+{
+    return legacy ? JoinPath(ZombieDir(), stem + ".asm") : AsmPathFor(folder, stem);
+}
+static std::string ZombieBinPath(const std::string& folder, const std::string& stem, bool legacy)
+{
+    return legacy ? JoinPath(ZombieDir(), stem) : BinPathFor(folder, stem);
+}
+
+// A warrior file by where it is, whatever it is taken for.
+static std::string DiskKey(const std::string& folder, const std::string& stem, bool legacy = false)
+{
+    return (legacy ? "\x01|" : ToLower(folder) + "|") + ToLower(stem);
+}
 
 // The file stem of a group's survivor: "Phoenix" -> "Phoenix1", but "Bot7" ->
 // "Bot7_1", because "Bot71" would read back as survivor 71 of "Bot".
@@ -411,7 +433,11 @@ static RefKey KeyOfRef(const Ref& r)
     }
     if (IsZombieRef(r))
     {
-        if (r.slot < (int)g_App.zombies.size()) { k.kind = 1; k.name = g_App.zombies[r.slot].sv.name; }
+        if (r.slot < (int)g_App.zombies.size()) 
+        {
+            const Zombie& z = g_App.zombies[r.slot];
+            k.kind = 1; k.folder = z.folder; k.name = z.sv.name; k.slot = z.legacy ? 1 : 0;
+        }
         return k;
     }
     if (r.player >= 0 && r.player < (int)g_App.players.size())
@@ -435,7 +461,11 @@ static Ref RefOfKey(const RefKey& k)
     else if (k.kind == 1)
     {
         for (int zi = 0; zi < (int)g_App.zombies.size(); zi++)
-            if (ToLower(g_App.zombies[zi].sv.name) == ToLower(k.name)) { r.player = kZombiePlayer; r.slot = zi; break; }
+        {
+            const Zombie& z = g_App.zombies[zi];
+            if (z.legacy == (k.slot == 1) && ToLower(z.sv.name) == ToLower(k.name) && ToLower(z.folder) == ToLower(k.folder))
+            { r.player = kZombiePlayer; r.slot = zi; break; }
+        }
     }
     else if (k.kind == 0)
     {
@@ -530,43 +560,64 @@ static bool RenamingRef(const Ref& r)
     if (!g_Rename.active) return false;
     const RefKey k = KeyOfRef(r);
     return k.kind == g_Rename.key.kind && ToLower(k.folder) == ToLower(g_Rename.key.folder) &&
-           ToLower(k.name) == ToLower(g_Rename.key.name);
+           ToLower(k.name) == ToLower(g_Rename.key.name) && (k.kind != 1 || k.slot == g_Rename.key.slot);
 }
 
-// Deletions kept for Ctrl+Z: the bytes of every file, and the rows as they were.
+// -----------------------------------------------------------------------------
+// The safe room: every change to the files, kept so it can be taken back
+//
+// A FileStep says what to do to the disk to get from here to there -- so the one
+// that undoes an operation, and the one that does it again, are the same kind of
+// thing, and carrying a step out hands back its opposite. Deleted files are kept
+// here whole (and go to the Recycle Bin as well).
+// -----------------------------------------------------------------------------
 struct FileBlob { std::string path; std::string bytes; };
-struct GhostRow
+struct FileMove { std::string from, to; };
+struct FileStep
 {
-    int         kind = 0;          // 0 group, 1 folder, 2 zombie
-    std::string folder;            // the folder the row was in (a folder's parent)
-    std::string label;
-    int         pos = 0;           // rows before it that are still there
-    unsigned    tint = 0x808080;
+    std::string what;                      // the operation, for the status line
+    std::vector<std::string> mkdirs;       // made first
+    std::vector<FileMove>    moves;        // files or whole directories, in this order
+    std::vector<FileBlob>    writes;       // files that come back
+    std::vector<std::string> removes;      // files that go (to the Recycle Bin)
+    std::vector<std::string> rmdirs;       // directories that go, if nothing is left in them
+    std::vector<std::string> rereads;      // files that stay, but as something else (zombie / survivor)
+    std::string state;                     // WsStateText for the rows that come back: colours, what is active
+    bool Empty() const
+    {
+        return mkdirs.empty() && moves.empty() && writes.empty() && removes.empty() && rmdirs.empty() && rereads.empty();
+    }
 };
-struct DeleteBatch
-{
-    double at = 0.0;
-    std::vector<FileBlob>    files;
-    std::vector<std::string> dirs;                     // recreated even when empty
-    std::vector<std::pair<int, Player>> groups;        // original index, the whole group
-    std::vector<GroupFolder> folders;
-    std::vector<std::pair<int, Zombie>> zombies;
-    struct Slot { std::string folder, group; int slot = 0; Survivor sv; unsigned tint = 0, tint2 = 0; bool twoTone = false; };
-    std::vector<Slot>     slots;                       // single survivors whose group stayed
-    std::vector<GhostRow> ghosts;
-    std::string what;
-};
-static std::vector<DeleteBatch> g_Trash;
-static const double kGhostSecs = 5.0;
+static std::vector<FileStep> g_Undo, g_Redo;
+static const size_t kUndoSteps = 100;
 
-// How visible a deleted row still is: 1 while it lingers, fading to 0.
-static float GhostAlpha(const DeleteBatch& b)
+// While an operation runs, what it does to the disk is noted here -- as the
+// step that would undo it.
+static FileStep* g_Rec = nullptr;
+static void RecMove(const std::string& from, const std::string& to)
 {
-    const double age = glfwGetTime() - b.at;
-    if (age >= kGhostSecs) return 0.0f;
-    if (age <= kGhostSecs - 0.8) return 1.0f;
-    return (float)((kGhostSecs - age) / 0.8);
+    if (g_Rec) g_Rec->moves.insert(g_Rec->moves.begin(), FileMove{ to, from });
 }
+static void RecCreated(const std::string& path)
+{
+    if (g_Rec && std::find(g_Rec->removes.begin(), g_Rec->removes.end(), path) == g_Rec->removes.end()) g_Rec->removes.push_back(path);
+}
+static void RecRemovedDir(const std::string& dir) { if (g_Rec) g_Rec->mkdirs.insert(g_Rec->mkdirs.begin(), dir); }
+
+// EnsureDirs, noting each directory it had to make.
+static bool MakeDirs(const std::string& p, std::vector<std::string>* made = nullptr)
+{
+    if (p.empty()) return false;
+    if (DirExists(p)) return true;
+    const std::string up = ParentDir(p);
+    if (!up.empty() && up != p && !DirExists(up) && !MakeDirs(up, made)) return false;
+    if (CreateDirectoryA(p.c_str(), NULL) == 0) return DirExists(p);
+    std::vector<std::string>* note = made ? made : (g_Rec ? &g_Rec->rmdirs : nullptr);
+    if (note) note->insert(note->begin(), p);         // innermost first, the order to remove them in
+    return true;
+}
+
+static std::string g_LastFolder;          // where the last deleted thing was: a paste goes there
 
 static void ClearWorkspace()
 {
@@ -581,6 +632,7 @@ static void ClearWorkspace()
     g_App.inspectWarrior = -1;
     g_App.game.clear();
     g_Rename = InlineRename();
+    g_LastFolder.clear();
 }
 
 // -----------------------------------------------------------------------------
@@ -590,6 +642,7 @@ struct DiskEntry
 {
     std::string folder, stem, asmPath, binPath;
     unsigned long long asmTime = 0, binTime = 0;
+    bool zombie = false, legacy = false;                 // legacy: in the old zombies directory
 };
 
 // One directory of both trees: its warriors (paired by file stem), then every
@@ -640,6 +693,7 @@ static void ScanTree(const std::string& folder, std::vector<std::string>& folder
     }
 }
 
+// The old zombies directory, when there is one.
 static void ScanZombies(std::vector<DiskEntry>& out)
 {
     const std::string z = ZombieDir();
@@ -662,7 +716,11 @@ static void ScanZombies(std::vector<DiskEntry>& out)
             e.asmTime = FileTimeOf(p);
         }
     }
-    for (auto& kv : here) out.push_back(kv.second);
+    for (auto& kv : here)
+    {
+        kv.second.zombie = kv.second.legacy = true;
+        out.push_back(kv.second);
+    }
 }
 
 // Fills a survivor from its files. The source is what a human edits, so where
@@ -746,7 +804,8 @@ static std::vector<Survivor> ReadDiskEntries(const std::vector<DiskEntry>& entri
             const size_t i = next.fetch_add(1);
             if (i >= entries.size()) break;
             const DiskEntry& e = entries[i];
-            LoadSurvivorFromDisk(out[i], e, AsmPathFor(e.folder, e.stem), BinPathFor(e.folder, e.stem), allowWrites);
+            LoadSurvivorFromDisk(out[i], e, ZombieAsmPath(e.folder, e.stem, e.legacy),
+                                 ZombieBinPath(e.folder, e.stem, e.legacy), allowWrites);
         }
     };
     int n = (int)std::thread::hardware_concurrency();
@@ -759,6 +818,26 @@ static std::vector<Survivor> ReadDiskEntries(const std::vector<DiskEntry>& entri
     return out;
 }
 
+static bool HeavyByName(const std::string& stem)
+{
+    // a trailing "h" is how the reference repository marks the heavy kind
+    return !stem.empty() && tolower((unsigned char)stem.back()) == 'h';
+}
+
+static void PlaceZombie(const DiskEntry& e, Survivor&& loaded)
+{
+    Zombie z;
+    z.speed  = g_App.zombieSpeed;
+    z.name   = e.stem;
+    z.folder = e.folder;
+    z.legacy = e.legacy;
+    z.heavy  = HeavyByName(e.stem);
+    z.tint   = kPlayerTints[(g_App.zombies.size() + 3) % (sizeof(kPlayerTints) / sizeof(kPlayerTints[0]))];
+    z.sv     = std::move(loaded);
+    g_App.zombies.push_back(std::move(z));
+    MarkPlayersChanged();
+}
+
 static void PlaceDiskEntries(const std::vector<DiskEntry>& entries, bool allowWrites)
 {
     std::vector<Survivor> loaded;
@@ -768,24 +847,12 @@ static void PlaceDiskEntries(const std::vector<DiskEntry>& entries, bool allowWr
         for (size_t i = 0; i < entries.size(); i++)
         {
             const DiskEntry& e = entries[i];
+            if (e.zombie) { if (pass == 0) PlaceZombie(e, std::move(loaded[i])); continue; }
             std::string base; int index = 0;
             SplitIndexedStem(e.stem, base, index);
             const bool numbered = (index >= 1 && index <= kSlotCount);
             if (numbered == (pass == 0)) PlaceDiskEntry(e, std::move(loaded[i]));
         }
-}
-
-static void LoadZombieEntry(const DiskEntry& e, bool allowWrites)
-{
-    Zombie z;
-    z.speed = g_App.zombieSpeed;
-    z.name  = e.stem;
-    z.tint  = kPlayerTints[(g_App.zombies.size() + 3) % (sizeof(kPlayerTints) / sizeof(kPlayerTints[0]))];
-    LoadSurvivorFromDisk(z.sv, e, JoinPath(ZombieDir(), e.stem + ".asm"), JoinPath(ZombieDir(), e.stem), allowWrites);
-    // a trailing "h" is how the reference repository marks the heavy kind
-    const std::string low = ToLower(e.stem);
-    z.heavy = !low.empty() && low.back() == 'h';
-    g_App.zombies.push_back(std::move(z));
 }
 
 // -----------------------------------------------------------------------------
@@ -840,7 +907,7 @@ static std::string NoTabs(std::string s)
 
 static std::string WsStateText()
 {
-    std::string s = "# CWEST8086 workspace: which groups are active, their colours, folded folders\n";
+    std::string s = "# CWEST8086 workspace: which groups are active, their colours, which files are zombies\n";
     char buf[96];
     for (const GroupFolder& f : g_App.folders)
         s += "folder\t" + f.path + "\t" + (f.collapsed ? "1" : "0") + "\n";
@@ -853,8 +920,8 @@ static std::string WsStateText()
     }
     for (const Zombie& z : g_App.zombies)
     {
-        snprintf(buf, sizeof(buf), "\t%d\t%d\t%d\t%u\n", z.speed, z.heavy ? 1 : 0, z.sv.enabled ? 1 : 0, z.tint);
-        s += "zombie\t" + z.sv.name + buf;
+        snprintf(buf, sizeof(buf), "\t%d\t%d\t%d\t%u\t", z.speed, z.heavy ? 1 : 0, z.sv.enabled ? 1 : 0, z.tint);
+        s += "zombie\t" + z.sv.name + buf + z.folder + (z.legacy ? "\told\n" : "\tfile\n");
     }
     return s;
 }
@@ -873,18 +940,21 @@ static std::vector<std::string> SplitTabs(const std::string& line)
     return out;
 }
 
-// Laid over a freshly read workspace. Groups the file does not know (new ones,
-// or a workspace opened for the first time) stay active with their own colour.
-static void ApplyWsState()
+// The state text, taken apart: what each row was like, by its place.
+struct WsState
 {
-    std::string text;
-    if (!ReadTextFile(WsStatePath(), text)) return;
-    g_WsStateWritten = text;
-    // folder|name -> group, once (a scan per line was quadratic)
-    std::unordered_map<std::string, int> groupAt;
-    for (int i = 0; i < (int)g_App.players.size(); i++)
-        groupAt.emplace(ToLower(g_App.players[(size_t)i].folder) + "|" + ToLower(g_App.players[(size_t)i].name), i);
+    struct Group { bool enabled = true; int bits = 3; unsigned tint = 0, tint2 = 0; bool twoTone = false; int order = 0; };
+    struct Zomb  { int speed = 2; bool heavy = false, enabled = true; unsigned tint = 0; int order = 0; };
+    std::unordered_map<std::string, Group> groups;       // by DiskKey(folder, group name)
+    std::unordered_map<std::string, Zomb>  zombies;      // by DiskKey of the file
+    std::unordered_map<std::string, bool>  folders;      // lower path -> folded
+};
+
+static WsState ParseWsState(const std::string& text)
+{
+    WsState st;
     size_t pos = 0;
+    int order = 0;
     while (pos < text.size())
     {
         size_t nl = text.find('\n', pos);
@@ -893,39 +963,64 @@ static void ApplyWsState()
         pos = nl + 1;
         if (line.empty() || line[0] == '#') continue;
         const std::vector<std::string> f = SplitTabs(line);
-        if (f[0] == "folder" && f.size() >= 3)
-        {
-            const int fi = FolderIndex(f[1]);
-            if (fi >= 0) g_App.folders[fi].collapsed = (f[2] == "1");
-        }
+        if (f[0] == "folder" && f.size() >= 3) st.folders[ToLower(f[1])] = (f[2] == "1");
         else if (f[0] == "group" && f.size() >= 8)
         {
-            auto at = groupAt.find(ToLower(f[1]) + "|" + ToLower(f[2]));
-            if (at != groupAt.end())
-            {
-                Player& pl = g_App.players[(size_t)at->second];
-                const int bits = atoi(f[4].c_str());
-                for (int k = 0; k < kSlotCount; k++)
-                    if (pl.slots[k].present) pl.slots[k].enabled = (bits >> k) & 1;
-                pl.enabled = (f[3] == "1");
-                pl.tint    = (unsigned)strtoul(f[5].c_str(), NULL, 10);
-                pl.tint2   = (unsigned)strtoul(f[6].c_str(), NULL, 10);
-                pl.twoTone = (f[7] == "1");
-            }
+            WsState::Group g;
+            g.enabled = (f[3] == "1");
+            g.bits    = atoi(f[4].c_str());
+            g.tint    = (unsigned)strtoul(f[5].c_str(), NULL, 10);
+            g.tint2   = (unsigned)strtoul(f[6].c_str(), NULL, 10);
+            g.twoTone = (f[7] == "1");
+            g.order   = order++;
+            st.groups[DiskKey(f[1], f[2])] = g;
         }
         else if (f[0] == "zombie" && f.size() >= 6)
         {
-            for (Zombie& z : g_App.zombies)
-            {
-                if (ToLower(z.sv.name) != ToLower(f[1])) continue;
-                z.speed      = ImClamp(atoi(f[2].c_str()), 1, 8);
-                z.heavy      = (f[3] == "1");
-                z.sv.enabled = (f[4] == "1");
-                if (f.size() >= 6) z.tint = (unsigned)strtoul(f[5].c_str(), NULL, 10);
-                break;
-            }
+            WsState::Zomb z;
+            z.speed   = ImClamp(atoi(f[2].c_str()), 1, 8);
+            z.heavy   = (f[3] == "1");
+            z.enabled = (f[4] == "1");
+            z.tint    = (unsigned)strtoul(f[5].c_str(), NULL, 10);
+            z.order   = order++;
+            // written before 1.01 it says no folder: the old zombies directory
+            const bool legacy = f.size() < 8 || f[7] == "old";
+            st.zombies[DiskKey(f.size() > 6 ? f[6] : std::string(), f[1], legacy)] = z;
         }
     }
+    return st;
+}
+
+// Which of the files are zombies: what the state says; for a file it does not
+// know, a name that starts with "zom".
+static void MarkZombies(std::vector<DiskEntry>& entries, const WsState& st)
+{
+    for (DiskEntry& e : entries)
+    {
+        if (e.legacy) continue;
+        if (st.zombies.count(DiskKey(e.folder, e.stem))) { e.zombie = true; continue; }
+        std::string base; int index = 0;
+        SplitIndexedStem(e.stem, base, index);
+        e.zombie = !st.groups.count(DiskKey(e.folder, base)) && ToLower(e.stem).compare(0, 3, "zom") == 0;
+    }
+}
+
+static void LayGroupState(Player& pl, const WsState::Group& g)
+{
+    for (int k = 0; k < kSlotCount; k++)
+        if (pl.slots[k].present) pl.slots[k].enabled = (g.bits >> k) & 1;
+    pl.enabled = g.enabled;
+    pl.tint    = g.tint;
+    pl.tint2   = g.tint2;
+    pl.twoTone = g.twoTone;
+}
+
+static void LayZombieState(Zombie& z, const WsState::Zomb& s)
+{
+    z.speed      = s.speed;
+    z.heavy      = s.heavy;
+    z.sv.enabled = s.enabled;
+    z.tint       = s.tint;
 }
 
 static void WriteWsStateNow()
@@ -1009,9 +1104,8 @@ static int LooseWarriorCount(const std::string& root)
     return n;
 }
 
-// Moves a flat pile into assembly / survivors / zombies. ".asm" is source; a
-// small file without an extension is machine code, and machine code whose
-// name starts with "zom" is a zombie. A directory of nothing but warriors is
+// Moves a flat pile into assembly and survivors. ".asm" is source; a small file
+// without an extension is machine code. A directory of nothing but warriors is
 // sorted the same way into a folder of the same name.
 static int SortFolderIntoSubfolders(const std::string& root)
 {
@@ -1022,12 +1116,12 @@ static int SortFolderIntoSubfolders(const std::string& root)
             if (!LooksLikeWarriorFile(p)) continue;
             const std::string fn  = FileNameOf(p);
             const std::string ext = ExtOf(fn);
-            const char* dst = (ext == ".asm") ? kAsmDir
-                            : (ToLower(fn).compare(0, 3, "zom") == 0 ? kZombDir : kSurvDir);
-            std::string to = JoinPath(root, dst);
-            if (!sub.empty() && dst != kZombDir) to = JoinPath(to, sub);
-            if (!EnsureDirs(to)) continue;
-            if (MoveFileA(p.c_str(), JoinPath(to, fn).c_str())) moved++;
+            std::string to = JoinPath(root, (ext == ".asm") ? kAsmDir : kSurvDir);
+            if (!sub.empty()) to = JoinPath(to, sub);
+            if (!MakeDirs(to)) continue;
+            if (!MoveFileA(p.c_str(), JoinPath(to, fn).c_str())) continue;
+            RecMove(p, JoinPath(to, fn));
+            moved++;
         }
     };
     sortDir(root, std::string());
@@ -1036,7 +1130,7 @@ static int SortFolderIntoSubfolders(const std::string& root)
         if (IsLayoutDirName(sub) || CleanFolderName(sub).empty()) continue;
         if (!LooksLikeSurvivorFolder(JoinPath(root, sub))) continue;
         sortDir(JoinPath(root, sub), sub);
-        RemoveDirectoryA(JoinPath(root, sub).c_str());   // goes only if the sort emptied it
+        if (RemoveDirectoryA(JoinPath(root, sub).c_str())) RecRemovedDir(JoinPath(root, sub));   // only if the sort emptied it
     }
     return moved;
 }
@@ -1088,16 +1182,26 @@ static void LoadWorkspaceContents()
     { PERF("o.clear"); ClearWorkspace(); }
     std::vector<std::string> folders;
     std::vector<DiskEntry> entries;
-    { PERF("o.scan"); ScanTree(std::string(), folders, entries, 0); }
-    { PERF("o.folders"); for (const std::string& f : folders) EnsureFolder(f); }
-    { PERF("o.place"); PlaceDiskEntries(entries, true); }
-
-    std::vector<DiskEntry> zs;
-    ScanZombies(zs);
-    for (const DiskEntry& e : zs) LoadZombieEntry(e, true);
-
+    { PERF("o.scan"); ScanTree(std::string(), folders, entries, 0); ScanZombies(entries); }
     g_WsStateWritten.clear();
-    { PERF("o.state"); ApplyWsState(); }
+    ReadTextFile(WsStatePath(), g_WsStateWritten);
+    const WsState st = ParseWsState(g_WsStateWritten);
+    MarkZombies(entries, st);
+    // folders load shut, however they were left
+    { PERF("o.folders"); for (const std::string& f : folders) { const int fi = EnsureFolder(f); g_App.folders[fi].collapsed = true; } }
+    { PERF("o.place"); PlaceDiskEntries(entries, true); }
+    // Groups the state does not know (new ones, or a workspace opened for the
+    // first time) stay active with their own colour.
+    for (Player& pl : g_App.players)
+    {
+        auto it = st.groups.find(DiskKey(pl.folder, pl.name));
+        if (it != st.groups.end()) LayGroupState(pl, it->second);
+    }
+    for (Zombie& z : g_App.zombies)
+    {
+        auto it = st.zombies.find(DiskKey(z.folder, z.sv.name, z.legacy));
+        if (it != st.zombies.end()) LayZombieState(z, it->second);
+    }
     SortFolders();
     { PERF("o.loose"); g_WsLooseFiles = LooseWarriorCount(WsRoot()); }
 }
@@ -1112,7 +1216,8 @@ static void CloseWorkspace()
     StopWatch();
     ClearWorkspace();
     g_WsStateWritten.clear();
-    g_Trash.clear();
+    g_Undo.clear();
+    g_Redo.clear();
     g_App.lastFolder.clear();
     g_WsLooseFiles = 0;
     g_App.status = "Workspace closed";
@@ -1171,8 +1276,10 @@ static void RevealInExplorer(const std::string& path)
 // Brings the lists in line with the disk after something changed it outside
 // the app: new files come in, files that are gone take their survivors with
 // them (unless there are edits in hand, which recreate the file), and a file
-// that was edited elsewhere is read again.
-static void ReconcileWorkspace()
+// that was edited elsewhere is read again. Rows that come in are laid out as
+// `lay` says (their colour, whether they are zombies); without one, as the state
+// file last had them. `freshOut` gets the rows that came in.
+static void ReconcileWorkspace(const WsState* lay = nullptr, std::vector<RefKey>* freshOut = nullptr)
 {
     if (!HasWorkspace()) return;
     if (!DirExists(WsRoot())) { g_App.status = "The workspace folder is gone: " + WsRoot(); return; }
@@ -1184,8 +1291,11 @@ static void ReconcileWorkspace()
     std::vector<std::string> folders;
     std::vector<DiskEntry> entries;
     ScanTree(std::string(), folders, entries, 0);
+    ScanZombies(entries);
+    WsState own;
+    if (!lay) { own = ParseWsState(g_WsStateWritten); lay = &own; }
     std::map<std::string, const DiskEntry*> disk;
-    for (const DiskEntry& e : entries) disk[ToLower(e.folder) + "|" + ToLower(e.stem)] = &e;
+    for (const DiskEntry& e : entries) disk[DiskKey(e.folder, e.stem, e.legacy)] = &e;
     std::set<std::string> matched;
 
     int added = 0, gone = 0, reread = 0;
@@ -1196,7 +1306,7 @@ static void ReconcileWorkspace()
         {
             Survivor& sv = pl.slots[k];
             if (!sv.present) continue;
-            const std::string key = ToLower(pl.folder) + "|" + ToLower(sv.name);
+            const std::string key = DiskKey(pl.folder, sv.name);
             auto it = disk.find(key);
             if (it == disk.end())
             {
@@ -1223,19 +1333,114 @@ static void ReconcileWorkspace()
         if (pl.LoadedCount() == 0) { g_App.players.erase(g_App.players.begin() + p); MarkPlayersChanged(); }
     }
 
+    for (int zi = (int)g_App.zombies.size() - 1; zi >= 0; zi--)
+    {
+        Zombie& z = g_App.zombies[zi];
+        const std::string key = DiskKey(z.folder, z.sv.name, z.legacy);
+        auto it = disk.find(key);
+        if (it == disk.end())
+        {
+            if (!z.sv.dirty) { g_App.zombies.erase(g_App.zombies.begin() + zi); MarkPlayersChanged(); gone++; }
+            continue;
+        }
+        matched.insert(key);
+        const DiskEntry& e = *it->second;
+        if (z.sv.dirty) continue;
+        if ((!e.asmPath.empty() && e.asmTime != z.sv.asmTime) ||
+            (e.asmPath.empty() && !e.binPath.empty() && e.binTime != z.sv.binTime))
+        {
+            LoadSurvivorFromDisk(z.sv, e, ZombieAsmPath(z.folder, e.stem, z.legacy), ZombieBinPath(z.folder, e.stem, z.legacy), false);
+            RefreshEditorIfOpen(&z.sv);
+            reread++;
+        }
+    }
+
     std::vector<DiskEntry> fresh;
     for (const DiskEntry& e : entries)
-        if (!matched.count(ToLower(e.folder) + "|" + ToLower(e.stem))) fresh.push_back(e);
-    for (const std::string& f : folders) if (FolderIndex(f) < 0) { EnsureFolder(f); added++; }
-    PlaceDiskEntries(fresh, true);
+        if (!matched.count(DiskKey(e.folder, e.stem, e.legacy))) fresh.push_back(e);
+    MarkZombies(fresh, *lay);
+    std::vector<std::string> newFolders;
+    for (const std::string& f : folders)
+        if (FolderIndex(f) < 0)
+        {
+            const int fi = EnsureFolder(f);
+            auto it = lay->folders.find(ToLower(f));
+            g_App.folders[fi].collapsed = it == lay->folders.end() || it->second;
+            newFolders.push_back(f);
+            added++;
+        }
+    std::set<std::string> hadGroup;
+    for (const DiskEntry& e : fresh)
+    {
+        if (e.zombie) continue;
+        std::string base; int index = 0;
+        SplitIndexedStem(e.stem, base, index);
+        const std::string gk = DiskKey(e.folder, base);
+        for (int p : PlayersInFolder(e.folder)) if (ToLower(g_App.players[p].name) == ToLower(base)) hadGroup.insert(gk);
+    }
+    { PERF("r.place"); PlaceDiskEntries(fresh, true); }
     added += (int)fresh.size();
+    // where each row is now (a scan per file that came in was quadratic)
+    std::unordered_map<std::string, int> groupAt, zombieAt;
+    if (!fresh.empty())
+    {
+        for (int i = 0; i < (int)g_App.players.size(); i++) groupAt.emplace(DiskKey(g_App.players[i].folder, g_App.players[i].name), i);
+        for (int i = 0; i < (int)g_App.zombies.size(); i++)
+            zombieAt.emplace(DiskKey(g_App.zombies[i].folder, g_App.zombies[i].sv.name, g_App.zombies[i].legacy), i);
+    }
+    std::set<std::string> laid;
+    for (const DiskEntry& e : fresh)
+    {
+        RefKey k;
+        k.folder = e.folder;
+        if (e.zombie)
+        {
+            k.kind = 1; k.name = e.stem; k.slot = e.legacy ? 1 : 0;
+            const std::string zk = DiskKey(e.folder, e.stem, e.legacy);
+            auto at = zombieAt.find(zk);
+            auto it = lay->zombies.find(zk);
+            if (at != zombieAt.end() && it != lay->zombies.end()) LayZombieState(g_App.zombies[at->second], it->second);
+        }
+        else
+        {
+            int index = 0;
+            SplitIndexedStem(e.stem, k.name, index);
+            k.kind = 0; k.slot = -1;
+            const std::string gk = DiskKey(e.folder, k.name);
+            auto at = groupAt.find(gk);
+            Player* pl = at == groupAt.end() ? NULL : &g_App.players[at->second];
+            auto it = lay->groups.find(gk);
+            const bool slotOk = index >= 1 && index <= kSlotCount;
+            if (hadGroup.count(gk))
+            {
+                // one of a group's two survivors came back
+                if (slotOk) k.slot = index - 1;
+                if (pl && it != lay->groups.end() && slotOk)
+                    pl->slots[index - 1].enabled = (it->second.bits >> (index - 1)) & 1;
+            }
+            else
+            {
+                if (!laid.insert(gk).second) continue;
+                if (pl && it != lay->groups.end()) LayGroupState(*pl, it->second);
+            }
+        }
+        if (freshOut && std::find_if(newFolders.begin(), newFolders.end(), [&](const std::string& f) { return FolderUnder(k.folder, f); }) == newFolders.end())
+            freshOut->push_back(k);
+    }
+    if (freshOut)
+        for (const std::string& f : newFolders)
+        {
+            bool inside = false;
+            for (const std::string& g : newFolders) if (ToLower(g) == ToLower(FolderParent(f))) inside = true;
+            if (!inside) { RefKey k; k.kind = 2; k.folder = f; freshOut->push_back(k); }
+        }
 
     // folders whose directories are gone, with nothing left in them
     for (int fi = (int)g_App.folders.size() - 1; fi >= 0; fi--)
     {
         const std::string& path = g_App.folders[fi].path;
         if (DirExists(TreeDir(kSurvDir, path)) || DirExists(TreeDir(kAsmDir, path))) continue;
-        if (!GroupsUnder(path).empty()) continue;
+        if (!GroupsUnder(path).empty() || !ZombiesUnder(path).empty()) continue;
         bool child = false;
         for (const GroupFolder& g : g_App.folders)
             if (ToLower(FolderParent(g.path)) == ToLower(path)) child = true;
@@ -1243,37 +1448,6 @@ static void ReconcileWorkspace()
         g_App.folders.erase(g_App.folders.begin() + fi);
         MarkFoldersChanged();
         gone++;
-    }
-
-    // zombies, the same way
-    {
-        std::vector<DiskEntry> zs;
-        ScanZombies(zs);
-        std::map<std::string, const DiskEntry*> zd;
-        for (const DiskEntry& e : zs) zd[ToLower(e.stem)] = &e;
-        std::set<std::string> zm;
-        for (int zi = (int)g_App.zombies.size() - 1; zi >= 0; zi--)
-        {
-            Zombie& z = g_App.zombies[zi];
-            auto it = zd.find(ToLower(z.sv.name));
-            if (it == zd.end())
-            {
-                if (!z.sv.dirty) { g_App.zombies.erase(g_App.zombies.begin() + zi); gone++; }
-                continue;
-            }
-            zm.insert(it->first);
-            const DiskEntry& e = *it->second;
-            if (z.sv.dirty) continue;
-            if ((!e.asmPath.empty() && e.asmTime != z.sv.asmTime) ||
-                (e.asmPath.empty() && !e.binPath.empty() && e.binTime != z.sv.binTime))
-            {
-                LoadSurvivorFromDisk(z.sv, e, JoinPath(ZombieDir(), e.stem + ".asm"), JoinPath(ZombieDir(), e.stem), false);
-                RefreshEditorIfOpen(&z.sv);
-                reread++;
-            }
-        }
-        for (const DiskEntry& e : zs)
-            if (!zm.count(ToLower(e.stem))) { LoadZombieEntry(e, true); added++; }
     }
 
     SortFolders();
@@ -1339,11 +1513,14 @@ static std::set<std::string> TakenGroupNames(const std::string& folder)
     return s;
 }
 
-static std::set<std::string> TakenZombieStems()
+// File stems (lower case) already used in a folder, by anything.
+static std::set<std::string> TakenStems(const std::string& folder)
 {
     std::set<std::string> s;
-    for (const Zombie& z : g_App.zombies) s.insert(ToLower(z.sv.name));
-    for (const std::string& p : ListDirFiles(ZombieDir())) s.insert(ToLower(StemOf(FileNameOf(p))));
+    for (const Zombie& z : g_App.zombies) if (ToLower(z.folder) == ToLower(folder)) s.insert(ToLower(z.sv.name));
+    for (const char* kind : { kSurvDir, kAsmDir })
+        for (const std::string& p : ListDirFiles(TreeDir(kind, folder))) s.insert(ToLower(StemOf(FileNameOf(p))));
+    if (folder.empty()) for (const std::string& p : ListDirFiles(ZombieDir())) s.insert(ToLower(StemOf(FileNameOf(p))));
     return s;
 }
 
@@ -1365,8 +1542,9 @@ static std::string TargetFolder()
     const Ref r = g_App.anchor.Valid() ? g_App.anchor
                 : (g_App.selection.empty() ? Ref() : g_App.selection.back());
     if (IsFolderRef(r) && r.slot < (int)g_App.folders.size()) return g_App.folders[r.slot].path;
+    if (IsZombieRef(r) && r.slot < (int)g_App.zombies.size()) return g_App.zombies[r.slot].folder;
     if (r.player >= 0 && r.player < (int)g_App.players.size()) return g_App.players[r.player].folder;
-    return std::string();
+    return FolderIndex(g_LastFolder) >= 0 ? g_LastFolder : std::string();
 }
 
 static void NewFolderIn(const std::string& parent)
@@ -1378,7 +1556,7 @@ static void NewFolderIn(const std::string& parent)
     for (const char* kind : { kSurvDir, kAsmDir })
         for (const std::string& d : ListSubDirs(TreeDir(kind, parent))) taken.insert(ToLower(d));
     const std::string path = FolderJoin(parent, UniqueName("New folder", taken, " "));
-    if (!EnsureDirs(TreeDir(kSurvDir, path)) || !EnsureDirs(TreeDir(kAsmDir, path)))
+    if (!MakeDirs(TreeDir(kSurvDir, path)) || !MakeDirs(TreeDir(kAsmDir, path)))
     {
         g_App.status = "Could not create " + TreeDir(kSurvDir, path);
         return;
@@ -1391,6 +1569,7 @@ static void NewFolderIn(const std::string& parent)
     g_App.selection.assign(1, r);
     g_App.anchor = r;
     BeginInlineRename(r);
+    g_GroupsFocus = true;
     g_App.status = "Created " + path + " -- type a name, Enter keeps it";
 }
 
@@ -1398,6 +1577,8 @@ static void NewGroupIn(const std::string& folder)
 {
     if (!HasWorkspace()) { g_App.status = "Open a workspace first"; return; }
     if (!folder.empty() && FolderIndex(folder) < 0) EnsureFolder(folder);
+    MakeDirs(TreeDir(kSurvDir, folder));
+    MakeDirs(TreeDir(kAsmDir, folder));
     const std::set<std::string> taken = TakenGroupNames(folder);
     std::string name;
     for (int i = 0; i < 26 && name.empty(); i++)
@@ -1423,6 +1604,8 @@ static void NewGroupIn(const std::string& folder)
         sv.enabled = true;
         ReassembleSurvivor(sv);
         ok = WriteSurvivorFiles(sv) && ok;
+        RecCreated(sv.asmPath);
+        RecCreated(sv.binPath);
     }
     RevealFolder(folder);
     Ref r; r.player = pi; r.slot = -1;
@@ -1431,41 +1614,50 @@ static void NewGroupIn(const std::string& folder)
     Ref open = r; open.slot = 0;
     OpenInEditor(open);
     BeginInlineRename(r);
+    g_GroupsFocus = true;
     g_App.status = ok ? "Created " + name + " -- type a name, Enter keeps it"
                       : "Created " + name + ", but could not write its files";
 }
 
-static void NewZombie()
+static void NewZombieIn(const std::string& folder)
 {
     if (!HasWorkspace()) { g_App.status = "Open a workspace first"; return; }
-    const std::string stem = UniqueName("zombie", TakenZombieStems(), " ");
+    if (!folder.empty() && FolderIndex(folder) < 0) EnsureFolder(folder);
+    MakeDirs(TreeDir(kSurvDir, folder));
+    MakeDirs(TreeDir(kAsmDir, folder));
+    const std::string stem = UniqueName("zombie", TakenStems(folder), " ");
     Zombie z;
-    z.name  = stem;
-    z.tint  = kPlayerTints[(g_App.zombies.size() + 3) % (sizeof(kPlayerTints) / sizeof(kPlayerTints[0]))];
-    z.speed = g_App.zombieSpeed;
+    z.name   = stem;
+    z.folder = folder;
+    z.tint   = kPlayerTints[(g_App.zombies.size() + 3) % (sizeof(kPlayerTints) / sizeof(kPlayerTints[0]))];
+    z.speed  = g_App.zombieSpeed;
     z.sv.name    = stem;
-    z.sv.asmPath = JoinPath(ZombieDir(), stem + ".asm");
-    z.sv.binPath = JoinPath(ZombieDir(), stem);
+    z.sv.asmPath = AsmPathFor(folder, stem);
+    z.sv.binPath = BinPathFor(folder, stem);
     z.sv.code    = kTemplate;
     z.sv.present = true;
     ReassembleSurvivor(z.sv);
-    WriteSurvivorFiles(z.sv);
+    const bool ok = WriteSurvivorFiles(z.sv);
+    RecCreated(z.sv.asmPath);
+    RecCreated(z.sv.binPath);
     FlushEditorToModel();
     g_App.zombies.push_back(std::move(z));
+    MarkPlayersChanged();
 
+    RevealFolder(folder);
     Ref r; r.player = kZombiePlayer; r.slot = (int)g_App.zombies.size() - 1;
     g_App.selection.assign(1, r);
     g_App.anchor = r;
     OpenInEditor(r);
     BeginInlineRename(r);
-    g_App.status = "Created " + stem;
+    g_GroupsFocus = true;
+    g_App.status = ok ? "Created " + stem + " -- type a name, Enter keeps it"
+                      : "Created " + stem + ", but could not write its files";
 }
 
 // -----------------------------------------------------------------------------
 // Renaming and moving
 // -----------------------------------------------------------------------------
-struct FileMove { std::string from, to; };
-
 // All or nothing: if one move fails, the ones already done are put back.
 static bool DoMoves(const std::vector<FileMove>& moves, std::string& err)
 {
@@ -1476,7 +1668,7 @@ static bool DoMoves(const std::vector<FileMove>& moves, std::string& err)
     for (const FileMove& m : moves)
     {
         if (m.from == m.to) continue;
-        EnsureDirs(ParentDir(m.to));
+        MakeDirs(ParentDir(m.to));
         if (!MoveFileA(m.from.c_str(), m.to.c_str()))
         {
             err = "could not move " + FileNameOf(m.from);
@@ -1485,6 +1677,7 @@ static bool DoMoves(const std::vector<FileMove>& moves, std::string& err)
         }
         done.push_back(m);
     }
+    for (const FileMove& m : done) RecMove(m.from, m.to);
     return true;
 }
 
@@ -1538,13 +1731,13 @@ static bool RenameZombie(int zi, const std::string& raw)
     if (stem.empty() || stem.find('.') != std::string::npos)
     { g_App.status = "\"" + raw + "\" can't be a zombie's file name"; return false; }
     if (stem == z.sv.name) return true;
-    std::set<std::string> taken = TakenZombieStems();
+    std::set<std::string> taken = TakenStems(z.folder);
     taken.erase(ToLower(z.sv.name));
-    if (taken.count(ToLower(stem))) { g_App.status = "There is already a zombie called " + stem; return false; }
+    if (taken.count(ToLower(stem))) { g_App.status = "There is already a file called " + stem + " here"; return false; }
 
     FlushEditorToModel();
     std::vector<FileMove> moves;
-    const std::string na = JoinPath(ZombieDir(), stem + ".asm"), nb = JoinPath(ZombieDir(), stem);
+    const std::string na = ZombieAsmPath(z.folder, stem, z.legacy), nb = ZombieBinPath(z.folder, stem, z.legacy);
     if (PathExists(z.sv.asmPath)) moves.push_back({ z.sv.asmPath, na });
     if (PathExists(z.sv.binPath)) moves.push_back({ z.sv.binPath, nb });
     std::string err;
@@ -1576,11 +1769,11 @@ static bool MoveFolderTo(const std::string& oldPath, const std::string& newPath)
     std::string err;
     if (!DoMoves(moves, err)) { g_App.status = "Could not move " + oldPath + ": " + err; return false; }
     // both trees keep the same shape
-    EnsureDirs(TreeDir(kSurvDir, newPath));
-    EnsureDirs(TreeDir(kAsmDir, newPath));
+    MakeDirs(TreeDir(kSurvDir, newPath));
+    MakeDirs(TreeDir(kAsmDir, newPath));
 
     auto rebase = [&](std::string& p) {
-        if (FolderUnder(p, oldPath)) p = newPath + p.substr(oldPath.size());
+        if (!p.empty() && FolderUnder(p, oldPath)) p = newPath + p.substr(oldPath.size());
     };
     for (GroupFolder& f : g_App.folders) rebase(f.path);
     for (Player& pl : g_App.players)
@@ -1594,9 +1787,16 @@ static bool MoveFolderTo(const std::string& oldPath, const std::string& newPath)
             sv.binPath = BinPathFor(pl.folder, sv.name);
         }
     }
-    for (RefKey& k : memo.sel) if (k.kind == 0 || k.kind == 2) rebase(k.folder);
+    for (Zombie& z : g_App.zombies)
+    {
+        if (z.legacy || !FolderUnder(z.folder, oldPath)) continue;
+        rebase(z.folder);
+        z.sv.asmPath = AsmPathFor(z.folder, z.sv.name);
+        z.sv.binPath = BinPathFor(z.folder, z.sv.name);
+    }
+    for (RefKey& k : memo.sel) rebase(k.folder);
     if (memo.anchor.kind >= 0) rebase(memo.anchor.folder);
-    if (memo.open.kind == 0) rebase(memo.open.folder);
+    if (memo.open.kind >= 0) rebase(memo.open.folder);
     SortFolders();
     RestoreSelection(memo);
     RevealFolder(FolderParent(newPath));
@@ -1613,7 +1813,9 @@ static bool RenameFolder(const std::string& path, const std::string& raw)
     return true;
 }
 
-static void MoveGroupsTo(const std::vector<int>& groups, const std::string& folderRaw)
+// Moves whatever these rows are -- groups, single survivors, zombies, folders
+// with everything in them -- into a folder ("" is the top).
+static void MoveItemsTo(const std::vector<RefKey>& items, const std::string& folderRaw)
 {
     if (!HasWorkspace()) return;
     std::string folder = folderRaw;
@@ -1622,65 +1824,151 @@ static void MoveGroupsTo(const std::vector<int>& groups, const std::string& fold
         const int fi = FolderIndex(folder);
         folder = fi >= 0 ? g_App.folders[fi].path : folder;     // an existing folder keeps its spelling
         EnsureFolder(folder);
-        EnsureDirs(TreeDir(kSurvDir, folder));
-        EnsureDirs(TreeDir(kAsmDir, folder));
+        MakeDirs(TreeDir(kSurvDir, folder));
+        MakeDirs(TreeDir(kAsmDir, folder));
     }
     FlushEditorToModel();
-    int moved = 0;
+    SelectionMemo memo = RememberSelection();
+    const std::string where = folder.empty() ? std::string("the top") : FolderLeaf(folder);
+    int groups = 0, singles = 0, zombies = 0, folders = 0;
     std::string firstErr;
-    for (int pi : groups)
+    auto refuse = [&firstErr](const std::string& why) { if (firstErr.empty()) firstErr = why; };
+    // the selection follows what moved
+    auto follow = [&memo](const RefKey& from, const RefKey& to) {
+        auto same = [&](const RefKey& k) {
+            return k.kind == from.kind && ToLower(k.folder) == ToLower(from.folder) && ToLower(k.name) == ToLower(from.name) &&
+                   (from.slot == -1 || k.slot == from.slot);
+        };
+        auto one = [&](RefKey& k) { if (same(k)) { k.folder = to.folder; if (k.kind == 1) k.slot = to.slot; } };
+        for (RefKey& k : memo.sel) one(k);
+        one(memo.anchor);
+        one(memo.open);
+    };
+
+    for (const RefKey& k : items)
     {
-        if (pi < 0 || pi >= (int)g_App.players.size()) continue;
-        Player& pl = g_App.players[pi];
-        if (ToLower(pl.folder) == ToLower(folder)) continue;
-        std::string why;
-        for (int q = 0; q < (int)g_App.players.size() && why.empty(); q++)
-            if (q != pi && ToLower(g_App.players[q].name) == ToLower(pl.name) &&
-                ToLower(g_App.players[q].folder) == ToLower(folder))
-                why = (folder.empty() ? std::string("there is already a loose group")
-                                      : FolderLeaf(folder) + " already has a group") + " called " + pl.name;
-        std::vector<FileMove> moves;
-        for (const Survivor& sv : pl.slots)
+        const Ref r = RefOfKey(k);
+        if (!r.Valid()) continue;
+        if (k.kind == 2)
         {
-            if (!sv.present) continue;
-            if (PathExists(sv.asmPath)) moves.push_back({ sv.asmPath, AsmPathFor(folder, sv.name) });
-            if (PathExists(sv.binPath)) moves.push_back({ sv.binPath, BinPathFor(folder, sv.name) });
+            // refs are worked out again after each folder: moving one reorders them
+            if (ToLower(FolderParent(k.folder)) == ToLower(folder)) continue;
+            RestoreSelection(memo);
+            if (MoveFolderTo(k.folder, FolderJoin(folder, FolderLeaf(k.folder)))) folders++;
+            else refuse(g_App.status);
+            memo = RememberSelection();
         }
-        if (why.empty()) DoMoves(moves, why);
-        if (!why.empty()) { if (firstErr.empty()) firstErr = why; continue; }
-        pl.folder = folder;
-        MarkPlayersChanged();
-        for (Survivor& sv : pl.slots)
+        else if (k.kind == 1)
         {
-            if (!sv.present) continue;
-            sv.asmPath = AsmPathFor(folder, sv.name);
-            sv.binPath = BinPathFor(folder, sv.name);
+            Zombie& z = g_App.zombies[r.slot];
+            if (ToLower(z.folder) == ToLower(folder)) continue;
+            if (TakenStems(folder).count(ToLower(z.sv.name))) { refuse(where + " already has a file called " + z.sv.name); continue; }
+            const std::string na = AsmPathFor(folder, z.sv.name), nb = BinPathFor(folder, z.sv.name);
+            std::vector<FileMove> moves;
+            if (PathExists(z.sv.asmPath)) moves.push_back({ z.sv.asmPath, na });
+            if (PathExists(z.sv.binPath)) moves.push_back({ z.sv.binPath, nb });
+            std::string why;
+            if (!DoMoves(moves, why)) { refuse(why); continue; }
+            z.folder = folder;
+            z.legacy = false;
+            z.sv.asmPath = na;
+            z.sv.binPath = nb;
+            MarkPlayersChanged();
+            follow(k, KeyOfRef(r));
+            zombies++;
         }
-        moved++;
+        else
+        {
+            Player& pl = g_App.players[r.player];
+            if (ToLower(pl.folder) == ToLower(folder)) continue;
+            const bool whole = k.slot < 0 || pl.LoadedCount() == 1;
+            RefKey tk; tk.kind = 0; tk.folder = folder; tk.name = pl.name; tk.slot = -1;
+            const Ref there = RefOfKey(tk);
+            if (whole && k.slot < 0 && there.Valid())
+            {
+                refuse((folder.empty() ? std::string("there is already a loose group") : where + " already has a group") + " called " + pl.name);
+                continue;
+            }
+            if (k.slot >= 0 && there.Valid() && g_App.players[there.player].slots[k.slot].present)
+            { refuse(where + " already has a " + pl.slots[k.slot].name); continue; }
+            std::vector<FileMove> moves;
+            for (int s = 0; s < kSlotCount; s++)
+            {
+                const Survivor& sv = pl.slots[s];
+                if (!sv.present || (k.slot >= 0 && s != k.slot)) continue;
+                if (PathExists(sv.asmPath)) moves.push_back({ sv.asmPath, AsmPathFor(folder, sv.name) });
+                if (PathExists(sv.binPath)) moves.push_back({ sv.binPath, BinPathFor(folder, sv.name) });
+            }
+            std::string why;
+            if (!DoMoves(moves, why)) { refuse(why); continue; }
+            auto rehome = [&folder](Survivor& sv) {
+                sv.asmPath = AsmPathFor(folder, sv.name);
+                sv.binPath = BinPathFor(folder, sv.name);
+            };
+            if (k.slot < 0)
+            {
+                pl.folder = folder;
+                for (Survivor& sv : pl.slots) if (sv.present) rehome(sv);
+                MarkPlayersChanged();
+                follow(k, tk);
+                groups++;
+            }
+            else
+            {
+                // one survivor: into the group of the same name there, or a new one
+                const int from = r.player;
+                const int to = FindOrCreatePlayer(pl.name, folder);     // (may move the list: pl is stale)
+                Player& a = g_App.players[from];
+                Player& b = g_App.players[to];
+                if (!there.Valid())
+                {
+                    b.tint = a.tint; b.tint2 = a.tint2; b.twoTone = a.twoTone; b.enabled = a.enabled;
+                }
+                b.slots[k.slot] = std::move(a.slots[k.slot]);
+                rehome(b.slots[k.slot]);
+                a.slots[k.slot] = Survivor();
+                a.slots[k.slot].enabled = false;
+                if (a.LoadedCount() == 0) g_App.players.erase(g_App.players.begin() + from);
+                MarkPlayersChanged();
+                follow(k, tk);
+                singles++;
+            }
+        }
     }
+    RestoreSelection(memo);
     RevealFolder(folder);
-    std::string s = "Moved " + std::to_string(moved) + " group(s) " +
-                    (folder.empty() ? std::string("to the top") : "into " + folder);
-    if (!firstErr.empty()) s += (moved ? "  -- skipped some: " : "  -- ") + firstErr;
-    g_App.status = (moved || !firstErr.empty()) ? s : "Already there";
+
+    std::string what;
+    auto part = [&what](int n, const char* one, const char* many) {
+        if (n) what += (what.empty() ? "" : ", ") + std::to_string(n) + " " + (n == 1 ? one : many);
+    };
+    part(folders, "folder", "folders");
+    part(groups, "group", "groups");
+    part(singles, "survivor", "survivors");
+    part(zombies, "zombie", "zombies");
+    if (what.empty()) g_App.status = firstErr.empty() ? "Already there" : "Not moved: " + firstErr;
+    else g_App.status = "Moved " + what + (folder.empty() ? " to the top" : " into " + folder) +
+                        (firstErr.empty() ? std::string() : "  -- skipped some: " + firstErr);
 }
 
-// A folder's groups and folders go up one level, and the folder goes.
+// A folder's groups, zombies and folders go up one level, and the folder goes.
 static void UngroupFolder(const std::string& path)
 {
     const int fi = FolderIndex(path);
     if (fi < 0) return;
     const std::string parent = FolderParent(path);
-    MoveGroupsTo(GroupsIn(path), parent);
-    std::vector<std::string> kids;
-    for (int c : FolderChildren(path)) kids.push_back(g_App.folders[c].path);
-    for (const std::string& c : kids) MoveFolderTo(c, FolderJoin(parent, FolderLeaf(c)));
-    if (!GroupsUnder(path).empty() || !FolderChildren(path).empty()) return;    // something would not move
+    std::vector<RefKey> inside;
+    for (int c : FolderChildren(path)) inside.push_back(FolderKey(c));
+    for (int p : GroupsIn(path)) inside.push_back(GroupKey(p));
+    for (int zi : ZombiesIn(path)) { Ref r; r.player = kZombiePlayer; r.slot = zi; inside.push_back(KeyOfRef(r)); }
+    MoveItemsTo(inside, parent);
+    if (!GroupsUnder(path).empty() || !ZombiesUnder(path).empty() || !FolderChildren(path).empty()) return;    // something would not move
     bool empty = true;
     for (const char* kind : { kSurvDir, kAsmDir })
         if (!ListDirFiles(TreeDir(kind, path)).empty() || !ListSubDirs(TreeDir(kind, path)).empty()) empty = false;
     if (!empty) { g_App.status = path + " still has other files in it, so it stays"; return; }
-    for (const char* kind : { kSurvDir, kAsmDir }) RemoveDirectoryA(TreeDir(kind, path).c_str());
+    for (const char* kind : { kSurvDir, kAsmDir })
+        if (RemoveDirectoryA(TreeDir(kind, path).c_str())) RecRemovedDir(TreeDir(kind, path));
     const int at = FolderIndex(path);
     if (at >= 0) g_App.folders.erase(g_App.folders.begin() + at);
     MarkFoldersChanged();
@@ -1689,24 +1977,23 @@ static void UngroupFolder(const std::string& path)
 }
 
 // -----------------------------------------------------------------------------
-// Deleting, and bringing back
+// Deleting
 //
-// Deleting sends the files to the Recycle Bin and keeps their bytes here, so
-// Ctrl+Z can write them back exactly. The rows stay on screen, struck through,
-// for a few seconds before they go.
+// The rows go at once. The files go to the Recycle Bin, and their bytes stay in
+// the safe room so Ctrl+Z can write them back exactly.
 // -----------------------------------------------------------------------------
-static bool SnapshotFile(const std::string& p, DeleteBatch& b)
+static bool SnapshotFile(const std::string& p, FileStep& b)
 {
     FileBlob f;
     f.path = p;
     if (!ReadFileBytes(p, f.bytes)) return false;
-    b.files.push_back(std::move(f));
+    b.writes.push_back(std::move(f));
     return true;
 }
 
-static void SnapshotTree(const std::string& dir, DeleteBatch& b, int depth = 0)
+static void SnapshotTree(const std::string& dir, FileStep& b, int depth = 0)
 {
-    b.dirs.push_back(dir);
+    b.mkdirs.push_back(dir);
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(JoinPath(dir, "*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
@@ -1728,7 +2015,7 @@ static void DeleteRefs(const std::vector<Ref>& refs)
     AppState& S = g_App;
 
     // what goes: folders (not counting one inside another that goes), groups
-    // (picked, or inside a folder that goes), lone survivors, zombies
+    // and zombies (picked, or inside a folder that goes), lone survivors
     std::vector<std::string> folders;
     for (const Ref& r : refs)
         if (IsFolderRef(r) && r.slot < (int)S.folders.size()) folders.push_back(S.folders[r.slot].path);
@@ -1742,87 +2029,69 @@ static void DeleteRefs(const std::vector<Ref>& refs)
         if (!inside && !dup) topFolders.push_back(f);
     }
     auto underGone = [&](const std::string& folder) {
-        for (const std::string& f : topFolders) if (FolderUnder(folder, f)) return true;
+        for (const std::string& f : topFolders) if (!folder.empty() && FolderUnder(folder, f)) return true;
         return false;
     };
 
-    std::set<int> groups;
+    std::set<int> groups, zombies;
     for (const Ref& r : refs)
         if (!IsFolderRef(r) && !IsZombieRef(r) && r.player >= 0 && r.player < (int)S.players.size() && r.slot == -1)
             groups.insert(r.player);
     for (int p = 0; p < (int)S.players.size(); p++) if (underGone(S.players[p].folder)) groups.insert(p);
+    for (const Ref& r : refs) if (IsZombieRef(r) && r.slot < (int)S.zombies.size()) zombies.insert(r.slot);
+    for (int z = 0; z < (int)S.zombies.size(); z++) if (underGone(S.zombies[z].folder)) zombies.insert(z);
 
-    std::vector<std::pair<int, int>> lone;     // survivors whose group stays
+    std::set<std::pair<int, int>> lone;        // survivors whose group stays
     for (const Ref& r : refs)
         if (!IsFolderRef(r) && !IsZombieRef(r) && r.player >= 0 && r.player < (int)S.players.size() &&
             r.slot >= 0 && r.slot < kSlotCount && !groups.count(r.player) && S.players[r.player].slots[r.slot].present)
-            lone.push_back(std::make_pair(r.player, r.slot));
-    std::set<int> zombies;
-    for (const Ref& r : refs) if (IsZombieRef(r) && r.slot < (int)S.zombies.size()) zombies.insert(r.slot);
+            lone.insert(std::make_pair(r.player, r.slot));
 
     if (topFolders.empty() && groups.empty() && lone.empty() && zombies.empty())
     { S.status = "Nothing selected to delete"; return; }
 
-    DeleteBatch b;
-    b.at = ImGui::GetTime();
+    FileStep back;
     std::vector<std::string> recycle;
-
     for (const std::string& f : topFolders)
-    {
-        const std::string parent = FolderParent(f);
-        int pos = 0;
-        for (int c : FolderChildren(parent))
-        {
-            if (ToLower(S.folders[c].path) == ToLower(f)) break;
-            bool goes = false;
-            for (const std::string& t : topFolders) if (ToLower(t) == ToLower(S.folders[c].path)) goes = true;
-            if (!goes) pos++;
-        }
-        GhostRow g; g.kind = 1; g.folder = parent; g.label = FolderLeaf(f); g.pos = pos;
-        b.ghosts.push_back(g);
         for (const char* kind : { kSurvDir, kAsmDir })
-            if (DirExists(TreeDir(kind, f))) { SnapshotTree(TreeDir(kind, f), b); recycle.push_back(TreeDir(kind, f)); }
-        for (const GroupFolder& gf : S.folders) if (FolderUnder(gf.path, f)) b.folders.push_back(gf);
-    }
+            if (DirExists(TreeDir(kind, f))) { SnapshotTree(TreeDir(kind, f), back); recycle.push_back(TreeDir(kind, f)); }
 
+    // a survivor's own files -- with what was typed since the last save in them
+    std::map<std::string, const Survivor*> typed;
+    auto take = [&](const Survivor& sv, bool filesToo) {
+        if (!sv.present) return;
+        if (sv.dirty && !sv.asmPath.empty()) typed[ToLower(sv.asmPath)] = &sv;
+        if (!filesToo) return;                       // they went with their folder
+        for (const std::string& path : { sv.asmPath, sv.binPath })
+            if (!path.empty() && PathExists(path) && SnapshotFile(path, back)) recycle.push_back(path);
+    };
+    std::string home;
+    bool haveHome = false;
+    auto from = [&](const std::string& f) { if (!haveHome) { home = f; haveHome = true; } };
+    if (!topFolders.empty()) from(FolderParent(topFolders[0]));
     for (int p : groups)
     {
-        const Player& pl = S.players[p];
-        b.groups.push_back(std::make_pair(p, pl));
-        if (underGone(pl.folder)) continue;          // its files went with the folder
-        int pos = 0;
-        for (int q : GroupsIn(pl.folder)) { if (q == p) break; if (!groups.count(q)) pos++; }
-        GhostRow g; g.kind = 0; g.folder = pl.folder; g.label = pl.name; g.pos = pos; g.tint = pl.tint;
-        b.ghosts.push_back(g);
-        for (const Survivor& sv : pl.slots)
-        {
-            if (!sv.present) continue;
-            for (const std::string& path : { sv.asmPath, sv.binPath })
-                if (!path.empty() && PathExists(path) && SnapshotFile(path, b)) recycle.push_back(path);
-        }
+        const bool gone = underGone(S.players[p].folder);
+        if (!gone) from(S.players[p].folder);
+        for (const Survivor& sv : S.players[p].slots) take(sv, !gone);
     }
-
-    for (const std::pair<int, int>& ls : lone)
-    {
-        const Player& pl = S.players[ls.first];
-        const Survivor& sv = pl.slots[ls.second];
-        DeleteBatch::Slot s;
-        s.folder = pl.folder; s.group = pl.name; s.slot = ls.second; s.sv = sv;
-        s.tint = pl.tint; s.tint2 = pl.tint2; s.twoTone = pl.twoTone;
-        b.slots.push_back(s);
-        for (const std::string& path : { sv.asmPath, sv.binPath })
-            if (!path.empty() && PathExists(path) && SnapshotFile(path, b)) recycle.push_back(path);
-    }
-
+    for (const std::pair<int, int>& ls : lone) { from(S.players[ls.first].folder); take(S.players[ls.first].slots[ls.second], true); }
     for (int zi : zombies)
     {
-        const Zombie& z = S.zombies[zi];
-        b.zombies.push_back(std::make_pair(zi, z));
-        GhostRow g; g.kind = 2; g.label = z.name; g.pos = zi; g.tint = z.tint;
-        for (int o : zombies) if (o < zi) g.pos--;
-        b.ghosts.push_back(g);
-        for (const std::string& path : { z.sv.asmPath, z.sv.binPath })
-            if (!path.empty() && PathExists(path) && SnapshotFile(path, b)) recycle.push_back(path);
+        const bool gone = underGone(S.zombies[zi].folder);
+        if (!gone) from(S.zombies[zi].folder);
+        take(S.zombies[zi].sv, !gone);
+    }
+    for (auto& t : typed)
+    {
+        bool have = false;
+        for (FileBlob& b : back.writes) if (ToLower(b.path) == t.first) { b.bytes = t.second->code; have = true; }
+        if (!have) back.writes.push_back({ t.second->asmPath, t.second->code });
+    }
+    if (g_Rec)
+    {
+        g_Rec->mkdirs = back.mkdirs;
+        g_Rec->writes = std::move(back.writes);
     }
 
     // the lists
@@ -1844,6 +2113,7 @@ static void DeleteRefs(const std::vector<Ref>& refs)
     MarkPlayersChanged();
     RestoreSelection(memo);
     g_Rename = InlineRename();
+    g_LastFolder = home;
 
     std::string what;
     auto part = [&what](int n, const char* one, const char* many) {
@@ -1855,11 +2125,7 @@ static void DeleteRefs(const std::vector<Ref>& refs)
     part((int)groups.size(), "group", "groups");
     part((int)lone.size(), "survivor", "survivors");
     part((int)zombies.size(), "zombie", "zombies");
-    b.what = what;
     RecycleInBackground(recycle);
-    b.at = glfwGetTime();                    // the rows linger from now
-    g_Trash.push_back(std::move(b));
-    if (g_Trash.size() > 30) g_Trash.erase(g_Trash.begin());
     g_GroupsFocus = true;
     S.status = "Deleted " + what + "  --  Ctrl+Z brings it back (it is in the Recycle Bin too)";
 }
@@ -1867,90 +2133,259 @@ static void DeleteRefs(const std::vector<Ref>& refs)
 static void DeleteSelection()
 {
     if (g_App.selection.empty()) { g_App.status = "Nothing selected"; return; }
-    DeleteRefs(g_App.selection);
+    WsOp op;
+    op.kind = WsOp::Delete;
+    for (const Ref& r : g_App.selection) op.items.push_back(KeyOfRef(r));
+    QueueWsOp(op);
 }
 
-static void UndoDelete()
+// -----------------------------------------------------------------------------
+// Taking a step back, and forward again
+// -----------------------------------------------------------------------------
+// One operation of RunWsOps: what it did to the files becomes the newest step
+// of the safe room -- if it did anything.
+struct StepScope
+{
+    FileStep step;
+    bool     on;
+    explicit StepScope(bool wanted) : on(wanted && HasWorkspace())
+    {
+        if (!on) return;
+        step.state = WsStateText();
+        g_Rec = &step;
+    }
+    ~StepScope()
+    {
+        if (!on) return;
+        g_Rec = nullptr;
+        if (step.Empty()) return;
+        // "Moved 2 groups into Bots", without the hints that follow it
+        step.what = g_App.status.substr(0, g_App.status.find(" -- "));
+        while (!step.what.empty() && step.what.back() == ' ') step.what.pop_back();
+        g_Undo.push_back(std::move(step));
+        if (g_Undo.size() > kUndoSteps) g_Undo.erase(g_Undo.begin());
+        g_Redo.clear();
+    }
+    StepScope(const StepScope&) = delete;
+    StepScope& operator=(const StepScope&) = delete;
+};
+
+// Carries a step out and hands back the one that undoes it. The rows it touches
+// are let go of first and read in again from where their files are afterwards.
+static bool ApplyStep(const FileStep& st, FileStep& inv, std::string& why)
 {
     AppState& S = g_App;
-    if (g_Trash.empty()) { S.status = "Nothing deleted to bring back"; return; }
-    RecycleWait();                           // the files have to be gone before they come back
-    const DeleteBatch& b = g_Trash.back();
-    // never write over something that has taken a deleted file's place since
-    for (const FileBlob& f : b.files)
-        if (PathExists(f.path)) { S.status = "Can't bring it back: " + FileNameOf(f.path) + " is there again"; return; }
-
     FlushEditorToModel();
-    SelectionMemo memo = RememberSelection();
-    for (const std::string& d : b.dirs) EnsureDirs(d);
-    int written = 0;
-    for (const FileBlob& f : b.files)
-        if (EnsureDirs(ParentDir(f.path)) && WriteFileBytes(f.path, f.bytes)) written++;
+    for (const FileMove& m : st.moves)
+    {
+        if (!PathExists(m.from)) { why = FileNameOf(m.from) + " is not where it was any more"; return false; }
+        if (ToLower(m.from) != ToLower(m.to) && PathExists(m.to)) { why = FileNameOf(m.to) + " is there again"; return false; }
+    }
+    for (const FileBlob& f : st.writes)
+        if (PathExists(f.path)) { why = FileNameOf(f.path) + " is there again"; return false; }
 
-    auto retime = [](Survivor& sv) {
-        if (!sv.present) return;
-        sv.asmTime = FileTimeOf(sv.asmPath);
-        sv.binTime = FileTimeOf(sv.binPath);
+    inv.what = st.what;
+    inv.state = WsStateText();
+    inv.rereads = st.rereads;
+    const SelectionMemo memo = RememberSelection();
+    bool openHit = false;
+
+    // the rows whose files this touches
+    std::unordered_set<std::string> roots;
+    for (const FileMove& m : st.moves) roots.insert(ToLower(m.from));
+    for (const std::string& p : st.removes) roots.insert(ToLower(p));
+    for (const std::string& p : st.rereads) roots.insert(ToLower(p));
+    auto touched = [&roots](const Survivor& sv) {
+        for (const std::string& start : { sv.asmPath, sv.binPath })
+            for (std::string p = ToLower(start); !p.empty(); p = ParentDir(p)) if (roots.count(p)) return true;
+        return false;
     };
-    std::vector<RefKey> back;
-    for (const GroupFolder& f : b.folders)
+    auto letGo = [&](Survivor& sv) {
+        if (!sv.present || !touched(sv)) return false;
+        if (sv.dirty) WriteSurvivorFiles(sv);        // what was typed goes along
+        if (SurvivorAt(S.open) == &sv) openHit = true;
+        return true;
+    };
+    std::vector<std::pair<int, int>> slots;
+    std::vector<int> zombies;
+    for (int p = 0; p < (int)S.players.size(); p++)
+        for (int k = 0; k < kSlotCount; k++) if (letGo(S.players[p].slots[k])) slots.push_back(std::make_pair(p, k));
+    for (int z = 0; z < (int)S.zombies.size(); z++) if (letGo(S.zombies[z].sv)) zombies.push_back(z);
+
+    // the disk
+    for (const std::string& p : st.removes)
     {
-        const int fi = EnsureFolder(f.path);
-        S.folders[fi].collapsed = f.collapsed;
+        if (DirExists(p)) SnapshotTree(p, inv);
+        else if (PathExists(p)) SnapshotFile(p, inv);
     }
-    for (const GroupFolder& f : b.folders)
+    for (const std::string& d : st.mkdirs) MakeDirs(d, &inv.rmdirs);
+    if (!DoMoves(st.moves, why)) { for (const std::string& d : inv.rmdirs) RemoveDirectoryA(d.c_str()); return false; }
+    for (const FileMove& m : st.moves) inv.moves.insert(inv.moves.begin(), FileMove{ m.to, m.from });
+    int failed = 0;
+    { PERF("u.write");
+    for (const FileBlob& f : st.writes)
     {
-        bool top = true;
-        for (const GroupFolder& g : b.folders) if (ToLower(g.path) == ToLower(FolderParent(f.path))) top = false;
-        if (top) { RefKey k; k.kind = 2; k.folder = f.path; back.push_back(k); }
+        if (MakeDirs(ParentDir(f.path), &inv.rmdirs) && WriteFileBytes(f.path, f.bytes)) inv.removes.push_back(f.path);
+        else failed++;
     }
-    std::vector<std::pair<int, Player>> groups = b.groups;
-    std::sort(groups.begin(), groups.end(),
-              [](const std::pair<int, Player>& x, const std::pair<int, Player>& y) { return x.first < y.first; });
-    for (std::pair<int, Player>& g : groups)
-    {
-        Player pl = g.second;
-        for (Survivor& sv : pl.slots) retime(sv);
-        if (!pl.folder.empty()) EnsureFolder(pl.folder);
-        const int at = ImMin(g.first, (int)S.players.size());
-        S.players.insert(S.players.begin() + at, pl);
-        MarkPlayersChanged();
-        bool inFolder = false;
-        for (const GroupFolder& f : b.folders) if (ToLower(f.path) == ToLower(pl.folder)) inFolder = true;
-        if (!inFolder) { RefKey k; k.kind = 0; k.folder = pl.folder; k.name = pl.name; k.slot = -1; back.push_back(k); }
     }
-    for (const DeleteBatch::Slot& s : b.slots)
+    std::vector<std::string> bin;
+    for (const std::string& p : st.removes) if (PathExists(p)) bin.push_back(p);
+    RecycleInBackground(bin);
+    RecycleWait();
+    for (const std::string& d : st.rmdirs)
+        if (RemoveDirectoryA(d.c_str())) inv.mkdirs.insert(inv.mkdirs.begin(), d);
+
+    // the lists
+    for (auto it = slots.rbegin(); it != slots.rend(); ++it)
     {
-        int pi = -1;
-        for (int p = 0; p < (int)S.players.size(); p++)
-            if (ToLower(S.players[p].name) == ToLower(s.group) && ToLower(S.players[p].folder) == ToLower(s.folder)) pi = p;
-        if (pi < 0)
+        S.players[it->first].slots[it->second] = Survivor();
+        S.players[it->first].slots[it->second].enabled = false;
+        if (S.players[it->first].LoadedCount() == 0) S.players.erase(S.players.begin() + it->first);
+    }
+    for (auto it = zombies.rbegin(); it != zombies.rend(); ++it) S.zombies.erase(S.zombies.begin() + *it);
+    for (int fi = (int)S.folders.size() - 1; fi >= 0; fi--)
+    {
+        // a folder that moved comes back in under its new name (or its new case)
+        for (const char* kind : { kSurvDir, kAsmDir })
         {
-            pi = FindOrCreatePlayer(s.group, s.folder);
-            S.players[pi].tint = s.tint; S.players[pi].tint2 = s.tint2; S.players[pi].twoTone = s.twoTone;
+            bool gone = false;
+            for (std::string p = ToLower(TreeDir(kind, S.folders[fi].path)); !p.empty() && !gone; p = ParentDir(p)) gone = roots.count(p) > 0;
+            if (gone) { S.folders.erase(S.folders.begin() + fi); break; }
         }
-        Survivor& slot = S.players[pi].slots[s.slot];
-        if (slot.present) continue;
-        slot = s.sv;
-        retime(slot);
-        RefKey k; k.kind = 0; k.folder = s.folder; k.name = s.group; k.slot = s.slot; back.push_back(k);
     }
-    std::vector<std::pair<int, Zombie>> zs = b.zombies;
-    std::sort(zs.begin(), zs.end(),
-              [](const std::pair<int, Zombie>& x, const std::pair<int, Zombie>& y) { return x.first < y.first; });
-    for (std::pair<int, Zombie>& z : zs)
+    MarkFoldersChanged();
+    g_App.open = Ref();                              // the refs are stale until the selection is found again
+
+    const WsState lay = ParseWsState(st.state);
+    std::vector<RefKey> fresh;
+    { PERF("u.read"); ReconcileWorkspace(&lay, &fresh); }
+
+    // the war order is the list's order: put it back the way it was
+    auto rank = [](const std::unordered_map<std::string, WsState::Group>& m, const std::string& k) {
+        auto it = m.find(k);
+        return it == m.end() ? INT_MAX : it->second.order;
+    };
+    std::stable_sort(S.players.begin(), S.players.end(), [&](const Player& a, const Player& b) {
+        return rank(lay.groups, DiskKey(a.folder, a.name)) < rank(lay.groups, DiskKey(b.folder, b.name));
+    });
+    std::stable_sort(S.zombies.begin(), S.zombies.end(), [&](const Zombie& a, const Zombie& b) {
+        auto za = lay.zombies.find(DiskKey(a.folder, a.sv.name, a.legacy)), zb = lay.zombies.find(DiskKey(b.folder, b.sv.name, b.legacy));
+        return (za == lay.zombies.end() ? INT_MAX : za->second.order) < (zb == lay.zombies.end() ? INT_MAX : zb->second.order);
+    });
+    MarkPlayersChanged();
+
+    SelectionMemo back = memo;
+    if (openHit) back.open = RefKey();               // its row is a new one, picked below
+    RestoreSelection(back);
+    if (openHit) CloseEditorBuffer();
+    if (!fresh.empty())
     {
-        retime(z.second.sv);
-        S.zombies.insert(S.zombies.begin() + ImMin(z.first, (int)S.zombies.size()), z.second);
-        RefKey k; k.kind = 1; k.name = z.second.sv.name; back.push_back(k);
+        for (const RefKey& k : fresh) RevealFolder(k.kind == 2 ? FolderParent(k.folder) : k.folder);
+        SelectKeys(fresh, openHit);
     }
-    const std::string what = b.what;
-    g_Trash.pop_back();
-    SortFolders();
+    if (failed) why = std::to_string(failed) + " file(s) could not be written";
+    return true;
+}
+
+static void StepBack(std::vector<FileStep>& from, std::vector<FileStep>& to, const char* said, const char* none)
+{
+    g_GroupsFocus = true;
+    if (!HasWorkspace() || from.empty()) { g_App.status = none; return; }
+    FileStep st = std::move(from.back());
+    from.pop_back();
+    FileStep inv;
+    std::string why;
+    if (!ApplyStep(st, inv, why))
+    {
+        // it can't be done any more, and keeping it would block the ones before it
+        ReconcileWorkspace();
+        g_App.status = "Can't take back \"" + st.what + "\": " + why;
+        return;
+    }
+    to.push_back(std::move(inv));
+    if (to.size() > kUndoSteps) to.erase(to.begin());
+    g_App.status = said + st.what + (why.empty() ? std::string() : "  -- " + why);
+}
+
+// Survivors become zombies and zombies survivors: the files stay where they
+// are, only what they are taken for changes.
+static void SwapKind(const std::vector<RefKey>& items)
+{
+    FlushEditorToModel();
+    WsState lay = ParseWsState(WsStateText());
+    std::vector<int> dropPlayers, dropZombies;
+    int toZombie = 0, toSurvivor = 0;
+    std::string err;
+    for (const RefKey& k : items)
+    {
+        const Ref r = RefOfKey(k);
+        if (!r.Valid() || k.kind == 2) continue;
+        if (k.kind == 1)
+        {
+            Zombie& z = g_App.zombies[r.slot];
+            if (z.legacy)
+            {
+                // out of the old zombies directory first
+                std::vector<FileMove> moves;
+                if (PathExists(z.sv.asmPath)) moves.push_back({ z.sv.asmPath, AsmPathFor(z.folder, z.sv.name) });
+                if (PathExists(z.sv.binPath)) moves.push_back({ z.sv.binPath, BinPathFor(z.folder, z.sv.name) });
+                if (!DoMoves(moves, err)) continue;
+                z.legacy = false;
+                z.sv.asmPath = AsmPathFor(z.folder, z.sv.name);
+                z.sv.binPath = BinPathFor(z.folder, z.sv.name);
+            }
+            if (z.sv.dirty) WriteSurvivorFiles(z.sv);
+            lay.zombies.erase(DiskKey(z.folder, z.sv.name));
+            std::string base; int index = 0;
+            SplitIndexedStem(z.sv.name, base, index);
+            WsState::Group g;
+            g.tint = z.tint;
+            g.tint2 = SlotTint(z.tint, 1);
+            g.enabled = z.sv.enabled;
+            g.bits = z.sv.enabled ? 3 : 0;
+            lay.groups.emplace(DiskKey(z.folder, base), g);
+            if (g_Rec) { g_Rec->rereads.push_back(z.sv.asmPath); g_Rec->rereads.push_back(z.sv.binPath); }
+            dropZombies.push_back(r.slot);
+            toSurvivor++;
+        }
+        else
+        {
+            Player& pl = g_App.players[r.player];
+            lay.groups.erase(DiskKey(pl.folder, pl.name));
+            for (int s = 0; s < kSlotCount; s++)
+            {
+                Survivor& sv = pl.slots[s];
+                if (!sv.present) continue;
+                if (sv.dirty) WriteSurvivorFiles(sv);
+                WsState::Zomb z;
+                z.speed = g_App.zombieSpeed;
+                z.heavy = HeavyByName(sv.name);
+                z.enabled = pl.enabled && sv.enabled;
+                z.tint = (s == 1 && pl.twoTone) ? pl.tint2 : SlotTint(pl.tint, s);
+                lay.zombies[DiskKey(pl.folder, sv.name)] = z;
+                if (g_Rec) { g_Rec->rereads.push_back(sv.asmPath); g_Rec->rereads.push_back(sv.binPath); }
+                toZombie++;
+            }
+            dropPlayers.push_back(r.player);
+        }
+    }
+    if (dropPlayers.empty() && dropZombies.empty()) { g_App.status = err.empty() ? "Nothing to change" : "Not changed: " + err; return; }
+    SelectionMemo memo = RememberSelection();
+    std::sort(dropPlayers.begin(), dropPlayers.end());
+    std::sort(dropZombies.begin(), dropZombies.end());
+    dropPlayers.erase(std::unique(dropPlayers.begin(), dropPlayers.end()), dropPlayers.end());
+    dropZombies.erase(std::unique(dropZombies.begin(), dropZombies.end()), dropZombies.end());
+    for (auto it = dropPlayers.rbegin(); it != dropPlayers.rend(); ++it) g_App.players.erase(g_App.players.begin() + *it);
+    for (auto it = dropZombies.rbegin(); it != dropZombies.rend(); ++it) g_App.zombies.erase(g_App.zombies.begin() + *it);
+    MarkPlayersChanged();
     RestoreSelection(memo);
-    for (const RefKey& k : back) if (k.kind == 0 || k.kind == 2) RevealFolder(k.kind == 2 ? FolderParent(k.folder) : k.folder);
-    SelectKeys(back, false);
-    S.status = "Brought back " + what;
+    std::vector<RefKey> fresh;
+    ReconcileWorkspace(&lay, &fresh);
+    SelectKeys(fresh, true);
+    g_GroupsFocus = true;
+    g_App.status = toZombie ? std::to_string(toZombie) + (toZombie == 1 ? " survivor is a zombie now" : " survivors are zombies now")
+                            : std::to_string(toSurvivor) + (toSurvivor == 1 ? " zombie is a survivor now" : " zombies are survivors now");
 }
 
 // -----------------------------------------------------------------------------
@@ -1962,9 +2397,33 @@ struct Incoming
     int  index = 0;
     bool source = false;
     bool zombie = false;
+    bool held = false;            // `bytes` has the file: src may be gone by now
+    std::string bytes;
+    int  key = -1;                // the row it was copied with (ClipState::keys)
+    std::string fromFolder;       // and the folder it was in then
 };
 
+// This workspace's own files, by lower-case path, and whether each is a zombie's.
+static std::unordered_map<std::string, bool> OwnFiles()
+{
+    std::unordered_map<std::string, bool> own;
+    for (const Player& pl : g_App.players)
+        for (const Survivor& sv : pl.slots)
+            if (sv.present) { own[ToLower(sv.asmPath)] = false; own[ToLower(sv.binPath)] = false; }
+    for (const Zombie& z : g_App.zombies) { own[ToLower(z.sv.asmPath)] = true; own[ToLower(z.sv.binPath)] = true; }
+    return own;
+}
+
+// Whether a file that comes in is a zombie. One of this workspace's own files is
+// what it is here; any other goes by its name, as a file on disk does.
+static bool SourceIsZombie(const std::string& path, const std::unordered_map<std::string, bool>& own)
+{
+    auto it = own.find(ToLower(path));
+    return it != own.end() ? it->second : ToLower(FileNameOf(path)).compare(0, 3, "zom") == 0;
+}
+
 static void CollectIncoming(const std::string& pathIn, const std::string& folder, bool zombie,
+                            const std::unordered_map<std::string, bool>& own,
                             std::vector<Incoming>& out, int depth, int& skipped)
 {
     std::string path = pathIn;
@@ -1979,20 +2438,20 @@ static void CollectIncoming(const std::string& pathIn, const std::string& folder
         bool z = zombie;
         if (low == kZombDir) z = true;
         else if (low == kSurvDir || low == kAsmDir) { /* its contents go where it was dropped */ }
-        else if (!zombie)
+        else
         {
             const std::string clean = CleanFolderName(leaf);
             if (clean.empty() || clean[0] == '.') return;
             sub = FolderJoin(folder, clean);
         }
-        for (const std::string& f : ListDirFiles(path)) CollectIncoming(f, sub, z, out, depth + 1, skipped);
-        for (const std::string& d : ListSubDirs(path)) CollectIncoming(JoinPath(path, d), sub, z, out, depth + 1, skipped);
+        for (const std::string& f : ListDirFiles(path)) CollectIncoming(f, sub, z, own, out, depth + 1, skipped);
+        for (const std::string& d : ListSubDirs(path)) CollectIncoming(JoinPath(path, d), sub, z, own, out, depth + 1, skipped);
         return;
     }
     if (IsHiddenAttr(a)) return;
     const std::string fn = FileNameOf(path), ext = ExtOf(fn);
     Incoming in;
-    in.src = path; in.folder = folder; in.zombie = zombie;
+    in.src = path; in.folder = folder; in.zombie = zombie || SourceIsZombie(path, own);
     if (ext == ".asm" || ext == ".s")
     {
         if (FileSizeOf(path) > 256 * 1024) { skipped++; return; }
@@ -2009,15 +2468,56 @@ static void CollectIncoming(const std::string& pathIn, const std::string& folder
     out.push_back(in);
 }
 
-// Copies warrior files and folders into the workspace. Files arrive the way
-// the workspace keeps them -- source under assembly, machine code under
-// survivors -- and a group whose name is taken where it lands gets "copy" added.
-static void ImportIntoWorkspace(const std::vector<std::string>& paths, const std::string& folder, bool zombies)
+// What was last copied or cut here. The files are held whole, so a paste works
+// even when the originals have been deleted since; the clipboard itself gets
+// their paths, for Explorer. It is ours for as long as nobody else writes to
+// the clipboard (its sequence number says so).
+struct ClipState
 {
-    if (!HasWorkspace()) { g_App.status = "Open a workspace first"; return; }
-    std::vector<Incoming> in;
-    int skipped = 0;
-    for (const std::string& p : paths) CollectIncoming(p, folder, zombies, in, 0, skipped);
+    std::vector<RefKey>   keys;       // the rows
+    std::vector<Incoming> files;
+    WsState               state;      // what those rows were like
+    std::string           root;       // the workspace they are from
+    DWORD                 seq = 0;
+    bool                  cut = false;
+    std::set<std::string> cutRows;    // RowId of each cut row, to draw them pale
+};
+static ClipState g_Clip;
+
+static std::string RowId(const RefKey& k)
+{
+    return std::to_string(k.kind) + "|" + ToLower(k.folder) + "|" + ToLower(k.name) + "|" + std::to_string(k.slot);
+}
+
+#ifdef CWEST_TEST_HOOKS
+// Test builds leave the machine's real clipboard alone.
+static DWORD g_TestClipSeq = 1;
+static DWORD ClipSeq() { return g_TestClipSeq; }
+#else
+static DWORD ClipSeq() { return GetClipboardSequenceNumber(); }
+#endif
+static bool ClipIsOurs() { return !g_Clip.files.empty() && g_Clip.seq == ClipSeq(); }
+
+// Whether a row is waiting to be moved by the next paste. Asked for every row
+// drawn, so the answer to "is the clipboard still ours" is kept for a frame.
+static bool IsCutRow(const Ref& r)
+{
+    if (!g_Clip.cut || g_Clip.cutRows.empty()) return false;
+    static int frame = -1;
+    static bool ours = false;
+    if (frame != g_FrameNo) { frame = g_FrameNo; ours = ClipIsOurs() && ToLower(g_Clip.root) == ToLower(WsRoot()); }
+    if (!ours) return false;
+    RefKey k = KeyOfRef(r);
+    if (g_Clip.cutRows.count(RowId(k))) return true;
+    if (k.kind == 0 && k.slot >= 0) { k.slot = -1; return g_Clip.cutRows.count(RowId(k)) > 0; }
+    return false;
+}
+
+// Puts warrior files into the workspace. Files arrive the way the workspace
+// keeps them -- source under assembly, machine code under survivors -- and a
+// group or zombie whose name is taken where it lands gets "copy" added.
+static void ImportItems(const std::vector<Incoming>& in, int skipped, const std::string& folder, const WsState* from)
+{
     if (in.empty())
     {
         g_App.status = skipped ? "Nothing to bring in: " + std::to_string(skipped) + " file(s) are not warriors"
@@ -2025,69 +2525,132 @@ static void ImportIntoWorkspace(const std::vector<std::string>& paths, const std
         return;
     }
 
-    std::map<std::string, std::set<std::string>> taken;     // per folder
-    std::map<std::string, std::string> renamed;             // folder|base -> new base
-    std::set<std::string> zTaken = TakenZombieStems();
-    std::map<std::string, std::string> zRenamed;            // stem -> new stem
+    std::map<std::string, std::set<std::string>> takenG, takenZ;   // per folder
+    std::map<std::string, std::string> renamed;                    // kind|folder|name -> new name
     std::vector<RefKey> landed;
+    WsState lay = ParseWsState(WsStateText());
     int copied = 0;
     for (const Incoming& f : in)
     {
-        std::string dst;
-        if (f.zombie)
+        const std::string fkey = ToLower(f.folder);
+        const std::string old = f.zombie ? f.stem : f.base;
+        std::set<std::string>& taken = f.zombie ? takenZ[fkey] : takenG[fkey];
+        const std::string key = (f.zombie ? "z|" : "g|") + fkey + "|" + ToLower(old);
+        if (!renamed.count(key))
         {
-            const std::string key = ToLower(f.stem);
-            if (!zRenamed.count(key))
+            taken = f.zombie ? TakenStems(f.folder) : TakenGroupNames(f.folder);
+            const std::string nb = taken.count(ToLower(old)) ? UniqueName(old + " copy", taken, " ") : old;
+            renamed[key] = nb;
+            RefKey k;
+            k.kind = f.zombie ? 1 : 0; k.folder = f.folder; k.name = nb; k.slot = f.zombie ? 0 : -1;
+            landed.push_back(k);
+            // what it was like where it came from, or what a new one is like
+            if (f.zombie)
             {
-                const std::string s = UniqueName(f.stem, zTaken, " copy ");
-                zTaken.insert(ToLower(s));
-                zRenamed[key] = s;
-                RefKey k; k.kind = 1; k.name = s; landed.push_back(k);
+                WsState::Zomb z;
+                z.speed = g_App.zombieSpeed;
+                z.heavy = HeavyByName(f.stem);
+                z.tint  = kPlayerTints[(g_App.zombies.size() + landed.size() + 2) % (sizeof(kPlayerTints) / sizeof(kPlayerTints[0]))];
+                if (from)
+                    for (int legacy = 0; legacy < 2; legacy++)
+                    {
+                        auto it = from->zombies.find(DiskKey(f.fromFolder, f.stem, legacy != 0));
+                        if (it != from->zombies.end()) { z = it->second; break; }
+                    }
+                lay.zombies[DiskKey(f.folder, nb)] = z;
             }
-            dst = JoinPath(ZombieDir(), zRenamed[key] + (f.source ? ".asm" : ""));
-        }
-        else
-        {
-            const std::string fkey = ToLower(f.folder);
-            if (!taken.count(fkey)) taken[fkey] = TakenGroupNames(f.folder);
-            const std::string key = fkey + "|" + ToLower(f.base);
-            if (!renamed.count(key))
+            else
             {
-                std::string nb = f.base;
-                if (taken[fkey].count(ToLower(nb)))
+                WsState::Group g;
+                g.tint = DefaultGroupTint(nb);
+                g.tint2 = SlotTint(g.tint, 1);
+                if (from && nb == old)
                 {
-                    nb = f.base + " copy";
-                    nb = UniqueName(nb, taken[fkey], " ");
+                    auto it = from->groups.find(DiskKey(f.fromFolder, old));
+                    if (it != from->groups.end()) g = it->second;
                 }
-                taken[fkey].insert(ToLower(nb));
-                renamed[key] = nb;
-                RefKey k; k.kind = 0; k.folder = f.folder; k.name = nb; k.slot = -1; landed.push_back(k);
-            }
-            const std::string nb = renamed[key];
-            const std::string stem = (nb == f.base) ? f.stem
-                                   : (f.index >= 1 && f.index <= kSlotCount) ? SurvivorStem(nb, f.index - 1) : nb;
-            dst = f.source ? AsmPathFor(f.folder, stem) : BinPathFor(f.folder, stem);
-            if (!f.folder.empty())
-            {
-                EnsureDirs(TreeDir(kSurvDir, f.folder));
-                EnsureDirs(TreeDir(kAsmDir, f.folder));
+                lay.groups[DiskKey(f.folder, nb)] = g;
             }
         }
-        if (!EnsureDirs(ParentDir(dst)) || PathExists(dst)) { skipped++; continue; }
-        if (CopyFileA(f.src.c_str(), dst.c_str(), TRUE)) copied++;
-        else skipped++;
+        const std::string nb = renamed[key];
+        const std::string stem = (f.zombie || nb == old) ? (f.zombie ? nb : f.stem)
+                               : (f.index >= 1 && f.index <= kSlotCount) ? SurvivorStem(nb, f.index - 1) : nb;
+        const std::string dst = f.source ? AsmPathFor(f.folder, stem) : BinPathFor(f.folder, stem);
+        MakeDirs(TreeDir(kSurvDir, f.folder));
+        MakeDirs(TreeDir(kAsmDir, f.folder));
+        if (!MakeDirs(ParentDir(dst)) || PathExists(dst)) { skipped++; continue; }
+        const bool ok = f.held ? WriteFileBytes(dst, f.bytes) : CopyFileA(f.src.c_str(), dst.c_str(), TRUE) != 0;
+        if (!ok) { skipped++; continue; }
+        copied++;
+        // both forms: whichever did not come along is made from the other
+        RecCreated(AsmPathFor(f.folder, stem));
+        RecCreated(BinPathFor(f.folder, stem));
     }
 
-    ReconcileWorkspace();
-    for (const RefKey& k : landed) if (k.kind == 0) RevealFolder(k.folder);
+    ReconcileWorkspace(&lay);
+    for (const RefKey& k : landed) RevealFolder(k.folder);
     SelectKeys(landed, true);
+    g_GroupsFocus = true;
     g_App.status = "Brought in " + std::to_string(copied) + " file(s)" +
-                   (folder.empty() || zombies ? std::string() : " into " + folder) +
+                   (folder.empty() ? std::string() : " into " + folder) +
                    (skipped ? "  -- skipped " + std::to_string(skipped) + " that are not warriors" : std::string());
 }
 
-static void PasteFromClipboard(const std::string& folder, bool zombies)
+static void ImportIntoWorkspace(const std::vector<std::string>& paths, const std::string& folder)
 {
+    if (!HasWorkspace()) { g_App.status = "Open a workspace first"; return; }
+    std::vector<Incoming> in;
+    int skipped = 0;
+    const std::unordered_map<std::string, bool> own = OwnFiles();
+    for (const std::string& p : paths) CollectIncoming(p, folder, false, own, in, 0, skipped);
+    ImportItems(in, skipped, folder, NULL);
+}
+
+static void PasteFromClipboard(const std::string& folder)
+{
+    if (!HasWorkspace()) { g_App.status = "Open a workspace first"; return; }
+    if (ClipIsOurs())
+    {
+        // cut rows that are still here simply move; whatever has gone since
+        // (deleted, or another workspace is open) is written from what was kept
+        std::vector<RefKey> move;
+        std::set<int> moved;
+        if (g_Clip.cut && ToLower(g_Clip.root) == ToLower(WsRoot()))
+            for (int i = 0; i < (int)g_Clip.keys.size(); i++)
+            {
+                const Ref r = RefOfKey(g_Clip.keys[(size_t)i]);
+                const Survivor* sv = SurvivorAt(r);
+                if (!r.Valid() || (sv && !sv->present)) continue;
+                move.push_back(g_Clip.keys[(size_t)i]);
+                moved.insert(i);
+            }
+        std::vector<Incoming> in;
+        for (const Incoming& f : g_Clip.files)
+        {
+            if (moved.count(f.key)) continue;
+            in.push_back(f);
+            in.back().folder = f.folder.empty() ? folder : FolderJoin(folder, f.folder);
+        }
+        std::string said;
+        if (!move.empty())
+        {
+            for (const RefKey& k : move)
+                if (k.kind == 2 && FolderUnder(folder, k.folder) && !folder.empty()) { g_App.status = "A folder can't go inside itself"; return; }
+            MoveItemsTo(move, folder);
+            said = g_App.status;
+        }
+        if (!in.empty()) { ImportItems(in, 0, folder, &g_Clip.state); if (!said.empty()) g_App.status = said + "; " + g_App.status; }
+        if (g_Clip.cut)
+        {
+            // a cut is pasted once
+            g_Clip = ClipState();
+#ifndef CWEST_TEST_HOOKS
+            if (OpenClipboard(g_Hwnd)) { EmptyClipboard(); CloseClipboard(); }
+#endif
+        }
+        return;
+    }
+
     std::vector<std::string> paths;
 #ifdef CWEST_TEST_HOOKS
     // test builds: the "clipboard" is testpaste.txt beside the exe, a path per line
@@ -2104,9 +2667,9 @@ static void PasteFromClipboard(const std::string& folder, bool zombies)
                 if (!p.empty()) paths.push_back(p);
                 pos = nl + 1;
             }
-            ImportIntoWorkspace(paths, folder, zombies);
-            return;
+            ImportIntoWorkspace(paths, folder);
         }
+        return;
     }
 #endif
     if (OpenClipboard(g_Hwnd))
@@ -2129,46 +2692,84 @@ static void PasteFromClipboard(const std::string& folder, bool zombies)
         g_App.status = "Nothing to paste -- copy warrior files in Explorer (or groups here) first";
         return;
     }
-    ImportIntoWorkspace(paths, folder, zombies);
+    ImportIntoWorkspace(paths, folder);
 }
 
 // The selection's files onto the clipboard, the way Explorer puts them there --
-// so they paste back in here as copies, or into any Explorer window.
-static void CopySelectionToClipboard()
+// so they paste back in here as copies (or, cut, move), or into any Explorer
+// window.
+static void SelectionToClipboard(bool cut)
 {
-    std::vector<std::string> paths;
-    auto add = [&paths](const std::string& p) {
-        if (p.empty() || !PathExists(p)) return;
-        for (const std::string& q : paths) if (ToLower(q) == ToLower(p)) return;
-        paths.push_back(p);
-    };
-    for (const Ref& r : g_App.selection)
+    if (!HasWorkspace()) return;
+    FlushEditorToModel();
+    if (g_App.autoSave) SaveDirty();            // what was just typed is copied too
+    std::vector<RefKey> keys;
     {
-        if (IsFolderRef(r))
+        // a row that goes with another picked one is not picked twice
+        std::vector<std::string> folders;
+        std::set<std::string> groups;
+        for (const Ref& r : g_App.selection)
         {
-            if (r.slot >= (int)g_App.folders.size()) continue;
-            add(TreeDir(kSurvDir, g_App.folders[r.slot].path));
-            add(TreeDir(kAsmDir, g_App.folders[r.slot].path));
-            continue;
+            const RefKey k = KeyOfRef(r);
+            if (k.kind == 2) folders.push_back(k.folder);
+            if (k.kind == 0 && k.slot < 0) groups.insert(DiskKey(k.folder, k.name));
         }
-        if (IsZombieRef(r))
+        for (const Ref& r : g_App.selection)
         {
-            if (r.slot >= (int)g_App.zombies.size()) continue;
-            add(g_App.zombies[r.slot].sv.binPath);
-            add(g_App.zombies[r.slot].sv.asmPath);
-            continue;
-        }
-        if (r.player < 0 || r.player >= (int)g_App.players.size()) continue;
-        const Player& pl = g_App.players[r.player];
-        for (int k = 0; k < kSlotCount; k++)
-        {
-            if (!pl.slots[k].present || (r.slot >= 0 && r.slot != k)) continue;
-            add(pl.slots[k].binPath);
-            add(pl.slots[k].asmPath);
+            const RefKey k = KeyOfRef(r);
+            if (k.kind < 0) continue;
+            bool with = false;
+            for (const std::string& f : folders)
+                if (FolderUnder(k.folder, f) && (k.kind != 2 || ToLower(k.folder) != ToLower(f))) with = true;
+            if (k.kind == 0 && k.slot >= 0)
+            {
+                if (groups.count(DiskKey(k.folder, k.name)) || !SurvivorAt(r) || !SurvivorAt(r)->present) with = true;
+            }
+            if (!with) keys.push_back(k);
         }
     }
-    if (paths.empty()) { g_App.status = "Nothing selected to copy"; return; }
 
+    ClipState clip;
+    clip.state = ParseWsState(WsStateText());
+    clip.root = WsRoot();
+    clip.cut = cut;
+    std::vector<std::string> paths;
+    const std::unordered_map<std::string, bool> own = OwnFiles();
+    for (const RefKey& k : keys)
+    {
+        const Ref r = RefOfKey(k);
+        if (!r.Valid()) continue;
+        const size_t first = clip.files.size();
+        int skipped = 0;
+        auto add = [&](const std::string& p) {
+            if (p.empty() || !PathExists(p)) return;
+            paths.push_back(p);
+            CollectIncoming(p, std::string(), false, own, clip.files, 0, skipped);
+        };
+        if (k.kind == 2) { add(TreeDir(kSurvDir, k.folder)); add(TreeDir(kAsmDir, k.folder)); }
+        else if (k.kind == 1) { add(g_App.zombies[r.slot].sv.binPath); add(g_App.zombies[r.slot].sv.asmPath); }
+        else
+            for (int s = 0; s < kSlotCount; s++)
+            {
+                const Survivor& sv = g_App.players[r.player].slots[s];
+                if (!sv.present || (k.slot >= 0 && k.slot != s)) continue;
+                add(sv.binPath);
+                add(sv.asmPath);
+            }
+        const std::string up = k.kind == 2 ? FolderParent(k.folder) : k.folder;
+        for (size_t i = first; i < clip.files.size(); i++)
+        {
+            Incoming& f = clip.files[i];
+            f.key = (int)clip.keys.size();
+            f.held = ReadFileBytes(f.src, f.bytes);
+            f.fromFolder = f.folder.empty() ? up : FolderJoin(up, f.folder);
+        }
+        clip.keys.push_back(k);
+        clip.cutRows.insert(RowId(k));
+    }
+    if (paths.empty()) { g_App.status = cut ? "Nothing selected to cut" : "Nothing selected to copy"; return; }
+
+#ifndef CWEST_TEST_HOOKS
     size_t chars = 0;
     for (const std::string& p : paths) chars += p.size() + 1;
     HGLOBAL mem = GlobalAlloc(GHND, sizeof(DROPFILES) + chars + 1);
@@ -2184,11 +2785,26 @@ static void CopySelectionToClipboard()
     {
         EmptyClipboard();
         if (!SetClipboardData(CF_HDROP, mem)) GlobalFree(mem);
+        // tells Explorer whether its paste copies or moves
+        if (HGLOBAL eff = GlobalAlloc(GHND, sizeof(DWORD)))
+        {
+            *(DWORD*)GlobalLock(eff) = cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
+            GlobalUnlock(eff);
+            if (!SetClipboardData(RegisterClipboardFormatA("Preferred DropEffect"), eff)) GlobalFree(eff);
+        }
         CloseClipboard();
-        g_App.status = "Copied " + std::to_string((int)paths.size()) + " file(s) -- Ctrl+V pastes them as copies";
     }
     else GlobalFree(mem);
+#endif
+    clip.seq = ClipSeq();
+    const std::string n = std::to_string((int)clip.files.size()) + (clip.files.size() == 1 ? " file" : " files");
+    g_App.status = cut ? "Cut " + n + " -- pick a folder and Ctrl+V moves them there"
+                       : "Copied " + n + " -- Ctrl+V pastes them as copies";
+    g_Clip = std::move(clip);
 }
+
+static void CopySelectionToClipboard() { SelectionToClipboard(false); }
+static void CutSelectionToClipboard()  { SelectionToClipboard(true); }
 
 // -----------------------------------------------------------------------------
 // The queue: changes asked for while the lists are being drawn
@@ -2211,26 +2827,20 @@ static void RunWsOps()
     if (g_WsOps.empty()) return;
     std::vector<WsOp> ops;
     ops.swap(g_WsOps);
+    { PERF("w.recycle"); RecycleWait(); }     // a deletion still on its way out has the disk first
     for (const WsOp& op : ops)
     {
+        // opening, closing and undoing itself are not steps to take back
+        const bool step = op.kind != WsOp::OpenWorkspace && op.kind != WsOp::PickWorkspace && op.kind != WsOp::CloseWorkspace &&
+                          op.kind != WsOp::Undo && op.kind != WsOp::Redo && op.kind != WsOp::RunFolders;
+        StepScope scope(step);
         switch (op.kind)
         {
         case WsOp::None: break;
         case WsOp::OpenWorkspace: OpenWorkspace(op.folder); break;
         case WsOp::PickWorkspace: PickWorkspace(); break;
         case WsOp::CloseWorkspace: CloseWorkspace(); break;
-        case WsOp::MoveGroups:
-        {
-            MoveGroupsTo(GroupIndicesOf(op.items), op.folder);
-            // folders picked along with the groups go too
-            for (const RefKey& k : op.items)
-                if (k.kind == 2 && ToLower(FolderParent(k.folder)) != ToLower(op.folder))
-                    MoveFolderTo(k.folder, FolderJoin(op.folder, FolderLeaf(k.folder)));
-            break;
-        }
-        case WsOp::MoveFolder:
-            MoveFolderTo(op.name, FolderJoin(op.folder, FolderLeaf(op.name)));
-            break;
+        case WsOp::MoveItems: MoveItemsTo(op.items, op.folder); break;
         case WsOp::Rename:
         {
             if (op.items.empty()) break;
@@ -2246,7 +2856,7 @@ static void RunWsOps()
         }
         case WsOp::NewFolder: NewFolderIn(op.folder); break;
         case WsOp::NewGroup:  NewGroupIn(op.folder); break;
-        case WsOp::NewZombie: NewZombie(); break;
+        case WsOp::NewZombie: NewZombieIn(op.folder); break;
         case WsOp::Ungroup:   UngroupFolder(op.folder); break;
         case WsOp::Delete:
         {
@@ -2255,9 +2865,11 @@ static void RunWsOps()
             DeleteRefs(refs);
             break;
         }
-        case WsOp::Undo:    UndoDelete(); break;
-        case WsOp::Import:  ImportIntoWorkspace(op.paths, op.folder, op.zombies); break;
-        case WsOp::Paste:   PasteFromClipboard(op.folder, op.zombies); break;
+        case WsOp::Undo:    StepBack(g_Undo, g_Redo, "Undone: ", "Nothing to undo in the workspace"); break;
+        case WsOp::Redo:    StepBack(g_Redo, g_Undo, "Done again: ", "Nothing to redo in the workspace"); break;
+        case WsOp::SwapKind: SwapKind(op.items); break;
+        case WsOp::Import:  ImportIntoWorkspace(op.paths, op.folder); break;
+        case WsOp::Paste:   PasteFromClipboard(op.folder); break;
         case WsOp::RunFolders:
         {
             std::vector<int> groups = GroupIndicesOf(op.items);
@@ -2273,6 +2885,7 @@ static void RunWsOps()
         }
         }
     }
+    WriteWsStateNow();             // which files are zombies is only written there
 }
 
 // -----------------------------------------------------------------------------
@@ -2289,10 +2902,10 @@ static void DrawSortPrompt()
     ImGui::TextWrapped("%s has warrior files lying loose in it.", FileNameOf(g_SortPromptRoot).c_str());
     ImGui::Spacing();
     ImGui::PushStyleColor(ImGuiCol_Text, Hex(Col::TextDim));
-    ImGui::TextWrapped("A workspace keeps source in assembly, machine code in survivors and zombies in "
-                       "zombies. Sorting moves .asm files into assembly, small files without an extension "
-                       "into survivors (or zombies, when the name starts with \"zom\"), and a directory of "
-                       "nothing but warriors in as a folder of groups. Everything else stays where it is.");
+    ImGui::TextWrapped("A workspace keeps source in assembly and machine code in survivors. Sorting moves "
+                       ".asm files into assembly, small files without an extension into survivors (one whose "
+                       "name starts with \"zom\" is a zombie), and a directory of nothing but warriors in as "
+                       "a folder of groups. Everything else stays where it is.");
     ImGui::PopStyleColor();
     ImGui::Spacing();
 

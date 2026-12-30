@@ -65,3 +65,7 @@ MSYS2 UCRT64 (`C:\msys64\ucrt64\bin` on PATH for g++ and windres).
 every harness into `build/tests/` (pass names to build only some). Run them from
 the project root. Each file's header says what it checks; `tests/ref/` has the
 Java reference and `VALIDATION.txt`, the recorded C++-vs-Java results.
+
+`tests/filestest.py` checks the groups bar end to end -- cut, copy, paste, undo,
+zombies in folders -- by playing clicks and keys into a test build of the app
+(the *Build ImGui App* command with `-DCWEST_TEST_HOOKS`).

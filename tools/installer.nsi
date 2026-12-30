@@ -6,7 +6,7 @@
 ;
 ;   makensis tools\installer.nsi
 ;
-; Optional defines: -DSRC=<release folder> -DVERSION=x.y.z -DOUTFILE=<setup.exe>.
+; Optional defines: -DSRC=<release folder> -DVERSION=x.y -DFILEVER=a.b.c.d -DOUTFILE=<setup.exe>.
 ; The version defaults to the ProductVersion in assets\app.rc, like the zip's.
 ;
 ; Where it installs: %LOCALAPPDATA%\Programs\CWEST8086, for the current Windows
@@ -72,13 +72,18 @@ SetCompressorDictSize 64
 !endif
 
 !ifndef VERSION
-  ; the line is   VALUE "ProductVersion",  "0.6.0.0"   -- take what follows the
-  ; comma, drop the quotes and spaces, and keep the first three numbers
+  ; the line is   VALUE "ProductVersion",  "1.01"   -- take what follows the
+  ; comma, without the quotes and spaces
   !searchparse /file "${ROOT}${S}assets${S}app.rc" `"ProductVersion",` RC_PV
   !searchreplace RC_PV `${RC_PV}` `"` ``
   !searchreplace RC_PV `${RC_PV}` ` ` ``
-  !searchparse `#${RC_PV}` `#` V_MAJ `.` V_MIN `.` V_PAT `.`
-  !define VERSION "${V_MAJ}.${V_MIN}.${V_PAT}"
+  !define VERSION "${RC_PV}"
+!endif
+!ifndef FILEVER
+  ; the same as four numbers, for the setup.exe's own version block
+  !searchparse /file "${ROOT}${S}assets${S}app.rc" `PRODUCTVERSION ` RC_FV
+  !searchreplace RC_FV `${RC_FV}` ` ` ``
+  !searchreplace FILEVER `${RC_FV}` `,` `.`
 !endif
 
 !ifndef OUTFILE
@@ -100,7 +105,7 @@ ShowInstDetails nevershow
 ShowUninstDetails nevershow
 
 !pragma warning disable 9100   ; no LegalCopyright key
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${FILEVER}"
 VIAddVersionKey /LANG=1033 "ProductName"     "${APP}"
 VIAddVersionKey /LANG=1033 "ProductVersion"  "${VERSION}"
 VIAddVersionKey /LANG=1033 "FileVersion"     "${VERSION}"

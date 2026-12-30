@@ -345,8 +345,8 @@ static void CodeView(cw::GuiSession& g, const cw::CpuState& stIn, int wi, float 
         return lin >= memLo && lin < memHiA;
     };
 
-    // the picked pointer pairs that land in this frame (IP has its own row)
-    const std::vector<PtrHit> hitsAll = PointerHits(stIn, false);
+    // the lookup table's pointers that land in this frame (IP has its own row)
+    const std::vector<PtrHit> hitsAll = PointerHits(g, wi, false);
     std::vector<int> hitOff;
     std::vector<const char*> hitName;
     for (const PtrHit& h : hitsAll)
@@ -640,7 +640,7 @@ static Ref RefOfWarrior(cw::GuiSession& g, int wi)
         { Ref r; r.player = p; r.slot = s; return r; }
     }
     for (int z = 0; z < (int)S.zombies.size(); z++)
-        if (wi < g.numWarriors() && g.replay().warriorName[(size_t)wi] == S.zombies[z].name)
+        if (wi < g.numWarriors() && g.replay().warriorName[(size_t)wi] == ZombieWarName(S.zombies[z]))
         { Ref r; r.player = kZombiePlayer; r.slot = z; return r; }
     return Ref();
 }
@@ -762,6 +762,127 @@ static void DrawConstants(cw::GuiSession& g, int wi)
     ImGui::EndChild();
 }
 
+// The lookup table itself: an expression a row, what it comes to beside it, and
+// an empty row at the end to type the next one into. wi < 0: no war to look in.
+static void DrawLookupTable(cw::GuiSession& g, int wi, int maxRows)
+{
+    AppState& S = g_App;
+    const bool live = g.ready() && wi >= 0 && wi < g.numWarriors();
+    const std::vector<LookValue> vals = live ? LookValues(g, wi) : std::vector<LookValue>();
+    // a little tighter than other fields: it shares the panel with the code
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8 * g_Scale, 2.5f * g_Scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 3 * g_Scale));
+    const float rowH = ImGui::GetFrameHeightWithSpacing();
+    const int rows = S.lookN + (S.lookN < kLookMax ? 1 : 0);
+    const bool scroll = maxRows > 0 && rows > maxRows;
+    ImGui::BeginChild("##lookup", ImVec2(0, rowH * (scroll ? maxRows : rows) + 2 * g_Scale), 0,
+                      scroll ? 0 : ImGuiWindowFlags_NoScrollbar);
+    const float w = ImGui::GetContentRegionAvail().x;
+    const float xW = ImGui::GetFrameHeight();
+    const float fieldW = ImClamp(w * 0.42f, 80.0f * g_Scale, 240.0f * g_Scale);
+    int drop = -1;
+    for (int i = 0; i < S.lookN; i++)
+    {
+        ImGui::PushID(i);
+        if (S.fontMono) ImGui::PushFont(S.fontMono, 0.0f);
+        ImGui::SetNextItemWidth(fieldW);
+        ImGui::InputText("##expr", S.look[i], sizeof(S.look[i]));
+        if (ImGui::IsItemDeactivatedAfterEdit() && !S.look[i][strspn(S.look[i], " ")]) drop = i;     // emptied: gone
+        if (S.fontMono) ImGui::PopFont();
+
+        ImGui::SameLine(0, 8 * g_Scale);
+        ImGui::AlignTextToFramePadding();
+        const float room = ImGui::GetContentRegionAvail().x - xW - 6 * g_Scale;
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        std::string text, tip;
+        ImU32 ink = HexU(Col::Text);
+        char b[160];
+        if (i < (int)vals.size())
+        {
+            const LookValue& v = vals[(size_t)i];
+            if (!v.ok) { text = v.why; ink = HexU(Col::Danger); tip = v.why; }
+            else if (v.pointer)
+            {
+                snprintf(b, sizeof(b), v.size == 1 ? "%04X:%04X   %02X" : "%04X:%04X   %04X", v.seg, v.off, (unsigned)v.num);
+                text = b;
+                const int inArena = OffsetInSegment(v.lin, (cw::s16)cw::War::ARENA_SEGMENT);
+                snprintf(b, sizeof(b), "Points at %04X:%04X%s\nThe %s there is %0*Xh = %d\n\n"
+                                       "Ringed in the arena, the stack, the shared page and the code", v.seg, v.off,
+                         inArena >= 0 ? "" : " -- outside the arena", v.size == 1 ? "byte" : "word", v.size * 2, (unsigned)v.num, (int)v.num);
+                tip = b;
+            }
+            else
+            {
+                const unsigned long long hex = (unsigned long long)v.num & (v.num >= -32768 && v.num <= 65535 ? 0xFFFFull : 0xFFFFFFFFull);
+                snprintf(b, sizeof(b), "%lld   %0*llXh", v.num, hex > 0xFFFF ? 8 : 4, hex);
+                text = b;
+                if (v.num > 32767 && v.num <= 65535) { snprintf(b, sizeof(b), "as a signed word: %d", (int)(short)v.num); tip = b; }
+            }
+        }
+        else { text = LookIsPointerText(S.look[i]) ? "a pointer" : "a number"; ink = HexU(Col::TextDim); }
+        ImGui::Dummy(ImVec2(ImMax(1.0f, room), ImGui::GetFrameHeight()));
+        const bool over = ImGui::IsItemHovered();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->PushClipRect(at, ImVec2(at.x + room, at.y + ImGui::GetFrameHeight()), true);
+        float tx = at.x;
+        const float ty = at.y + ImGui::GetStyle().FramePadding.y;
+        if (LookIsPointerText(S.look[i]))
+        {
+            // the ring's own colour, so the two read as one thing
+            dl->AddCircle(ImVec2(tx + 5 * g_Scale, at.y + ImGui::GetFrameHeight() * 0.5f), 3.5f * g_Scale, HexU(S.hlColor), 12, 1.6f * g_Scale);
+            tx += 16 * g_Scale;
+        }
+        if (S.fontMono) ImGui::PushFont(S.fontMono, 0.0f);
+        dl->AddText(ImVec2(tx, ty), ink, text.c_str());
+        if (S.fontMono) ImGui::PopFont();
+        dl->PopClipRect();
+        if (over && !tip.empty()) ImGui::SetTooltip("%s", tip.c_str());
+
+        ImGui::SameLine(0, 6 * g_Scale);
+        BtnState x = BareButton("##drop", ImVec2(xW, ImGui::GetFrameHeight()));
+        const ImVec2 c((x.mn.x + x.mx.x) * 0.5f, (x.mn.y + x.mx.y) * 0.5f);
+        const float a = 3.5f * g_Scale;
+        const ImU32 xc = HexU(x.hovered ? Col::Danger : Col::TextDim, x.hovered ? 1.0f : 0.7f);
+        dl->AddLine(ImVec2(c.x - a, c.y - a), ImVec2(c.x + a, c.y + a), xc, 1.4f * g_Scale);
+        dl->AddLine(ImVec2(c.x - a, c.y + a), ImVec2(c.x + a, c.y - a), xc, 1.4f * g_Scale);
+        if (x.hovered) ImGui::SetTooltip("Take it out of the table");
+        if (x.clicked) drop = i;
+        ImGui::PopID();
+    }
+    if (S.lookN < kLookMax)
+    {
+        static char next[sizeof(S.look[0])] = "";
+        static bool again = false;
+        if (S.fontMono) ImGui::PushFont(S.fontMono, 0.0f);
+        ImGui::SetNextItemWidth(fieldW);
+        if (again) { ImGui::SetKeyboardFocusHere(); again = false; }
+        const bool enter = ImGui::InputTextWithHint("##next", "[BX+SI]", next, sizeof(next), ImGuiInputTextFlags_EnterReturnsTrue);
+        if ((enter || ImGui::IsItemDeactivatedAfterEdit()) && next[strspn(next, " ")])
+        {
+            snprintf(S.look[S.lookN++], sizeof(S.look[0]), "%s", next);
+            next[0] = 0;
+            again = enter;               // Enter: ready for another
+        }
+        if (S.fontMono) ImGui::PopFont();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Type an expression, Enter adds it.\n\n"
+                              "[BX+SI]   [ES:DI]   [BP-2]   byte [SI]    in brackets: a pointer, ringed in every panel\n"
+                              "AX*2   CX-1   word [BX]+4   DL & 0Fh       otherwise: a number\n\n"
+                              "A pointer goes through DS (SS with BP or SP) unless you name a segment.\n"
+                              "The survivor's own EQU constants work too.");
+        ImGui::SameLine(0, 8 * g_Scale);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(Hex(Col::TextDim, 0.7f), "add an expression");
+    }
+    if (drop >= 0)
+    {
+        for (int i = drop; i + 1 < S.lookN; i++) memcpy(S.look[i], S.look[i + 1], sizeof(S.look[i]));
+        S.look[--S.lookN][0] = 0;
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+}
+
 static void DrawWarriorInspector(cw::GuiSession& g, int wi, bool popped)
 {
     if (!g.ready())
@@ -834,9 +955,9 @@ static void DrawWarriorInspector(cw::GuiSession& g, int wi, bool popped)
                               flag ? "stop following" : "follow", reg);
     };
 
-    // The pointer pairs picked in Options (the same ones the arena rings), each
-    // shown wherever its address falls -- the stack, the shared page or both.
-    const std::vector<PtrHit> hits = PointerHits(st, true);
+    // The lookup table's pointers (the same ones the arena rings), each shown
+    // wherever its address falls -- the stack, the shared page or both.
+    const std::vector<PtrHit> hits = PointerHits(g, wi, true);
 
     auto drawColumns = [&](float w, float h) {
         (void)w;
@@ -993,6 +1114,8 @@ static void DrawWarriorInspector(cw::GuiSession& g, int wi, bool popped)
         FlagBits((cw::u16)flagsNow, wi);
         g_RegCellW = 0.0f;
 
+        caption("LOOKUP", "[ ] is a pointer, anything else a number");
+        DrawLookupTable(g, wi, 4);
         DrawConstants(g, wi);
 
         ImGui::Dummy(ImVec2(0, 3 * g_Scale));

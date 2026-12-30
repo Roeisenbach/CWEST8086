@@ -184,6 +184,18 @@ static std::string NetComputerName()
 
 static const char* kCloudflaredPage = "https://github.com/cloudflare/cloudflared/releases/latest";
 
+// Cloudflare hands the address out before the name exists in DNS -- by seconds
+// on a good day, by many minutes on a bad one (cloudflared issue 1835,
+// December 2026). Until then nobody can join, and a joiner that asks too early
+// has the "no such name" remembered. So the panel holds the address back
+// until this says the name is out.
+enum { NAME_WAITING = 0, NAME_LIVE = 1, NAME_UNKNOWN = 2 };   // unknown: could not ask
+struct NetNameWatch
+{
+    std::atomic<bool> stop{false};
+    std::atomic<int>  state{NAME_WAITING};
+};
+
 struct NetTunnel
 {
     HANDLE      proc = NULL, job = NULL, pipe = NULL;
@@ -193,6 +205,7 @@ struct NetTunnel
     std::string lastLine;             // cloudflared's latest complaint, for the panel
     std::atomic<bool> running{false};
     double      startedAt = 0.0;
+    std::shared_ptr<NetNameWatch> watch;   // set once there is a url; under mu
 };
 static NetTunnel g_Tunnel;
 
@@ -209,6 +222,30 @@ static std::string NetTunnelUrl()
     return g_Tunnel.url;
 }
 
+static int NetTunnelNameState()
+{
+    std::lock_guard<std::mutex> lk(g_Tunnel.mu);
+    return g_Tunnel.watch ? g_Tunnel.watch->state.load() : NAME_WAITING;
+}
+
+// On a thread of its own that owns its share of `w`, so stopping the tunnel
+// never waits for a lookup.
+static void NetWatchName(std::shared_ptr<NetNameWatch> w, std::string host)
+{
+    std::thread([w, host]() {
+        int misses = 0;
+        while (!w->stop.load())
+        {
+            const int r = cw::netNamePublished(host);
+            if (r == 1) { w->state.store(NAME_LIVE); return; }
+            misses = r < 0 ? misses + 1 : 0;
+            if (r == 0) w->state.store(NAME_WAITING);
+            else if (misses >= 3) w->state.store(NAME_UNKNOWN);
+            for (int i = 0; i < 50 && !w->stop.load(); i++) Sleep(100);
+        }
+    }).detach();
+}
+
 static void NetTunnelStop()
 {
     NetTunnel& t = g_Tunnel;
@@ -217,6 +254,7 @@ static void NetTunnelStop()
     if (t.reader.joinable()) t.reader.join();        // the pipe broke when cloudflared went
     if (t.pipe) { CloseHandle(t.pipe); t.pipe = NULL; }
     std::lock_guard<std::mutex> lk(t.mu);
+    if (t.watch) { t.watch->stop.store(true); t.watch.reset(); }
     t.url.clear();
     t.lastLine.clear();
     t.running.store(false);
@@ -286,7 +324,13 @@ static bool NetTunnelStart(int port, std::string& why)
                     if (u.size() > 26 && u.compare(u.size() - 18, 18, ".trycloudflare.com") == 0)
                     {
                         std::lock_guard<std::mutex> lk(tt.mu);
-                        tt.url = u;
+                        if (tt.url != u)
+                        {
+                            tt.url = u;
+                            if (tt.watch) tt.watch->stop.store(true);
+                            tt.watch = std::make_shared<NetNameWatch>();
+                            NetWatchName(tt.watch, u.substr(8));
+                        }
                     }
                 }
                 if (line.find(" ERR ") != std::string::npos || line.find("failed") != std::string::npos)
