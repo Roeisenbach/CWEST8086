@@ -10,6 +10,7 @@
 //    drag <row> => <row>      dump <file>      quit
 //    swapkind <row>           survivors <-> zombies, as the menu does
 //    drop <path> => <folder>  files from outside, as if dropped there
+//    clickat <x> <y>          a click anywhere in the window
 //    panel <name>             brings a panel to the front
 //    round <n>                plays the war out and goes to that round
 //    code <text>              replaces the open survivor's source, as typing would
@@ -93,6 +94,7 @@ static void TestDriveTick()
     else if (cmd == "click")      { if (centre(arg, c)) clickAt(c, ImGuiKey_None); }
     else if (cmd == "ctrlclick")  { if (centre(arg, c)) clickAt(c, ImGuiMod_Ctrl); }
     else if (cmd == "shiftclick") { if (centre(arg, c)) clickAt(c, ImGuiMod_Shift); }
+    else if (cmd == "clickat")    { float x = 0, y = 0; sscanf(arg.c_str(), "%f %f", &x, &y); clickAt(ImVec2(x, y), ImGuiKey_None); }
     else if (cmd == "blank")      clickAt(ImVec2((g_TestList.x + g_TestList.z) * 0.5f, g_TestList.w - 12.0f), ImGuiKey_None);
     else if (cmd == "drag")
     {

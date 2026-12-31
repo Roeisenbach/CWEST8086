@@ -58,6 +58,8 @@ Lookup table
   Under the registers in Debug (and in Options > Debugger), type expressions to
   watch. One in brackets, like [BX+SI] or [ES:DI], is a pointer and is ringed in
   the arena, stack, shared page and code; anything else, like AX*2, is a number.
+  Click LOOKUP to fold the table, the ring beside a row to stop marking that
+  pointer, and a tag in a list to move it off what it covers.
 
 int 0x89 and the smart check
 ----------------------------

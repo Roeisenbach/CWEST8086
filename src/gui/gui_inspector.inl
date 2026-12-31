@@ -406,7 +406,7 @@ static void CodeView(cw::GuiSession& g, const cw::CpuState& stIn, int wi, float 
 
         // pointers into this instruction: a ring on the byte (or the line, when
         // that byte is not on show), the name over the address
-        int tagK = 0;
+        std::vector<const char*> tags;
         for (size_t i = 0; i < hitOff.size(); i++)
         {
             const int rel = (int)(cw::u16)(hitOff[i] - at);
@@ -420,8 +420,9 @@ static void CodeView(cw::GuiSession& g, const cw::CpuState& stIn, int wi, float 
             else
                 PointerRing(dl, ImVec2(textX - 3 * g_Scale, y - 1), ImVec2(codeRight - 6 * g_Scale, y + rowH - 3),
                             3 * g_Scale, 1.4f * g_Scale);
-            PointerListTag("code", hitName[i], ImVec2(wpos.x + 4 * g_Scale, y), rowH - 2, textX, tagK++);
+            tags.push_back(hitName[i]);
         }
+        PointerListTag("code", tags, ImVec2(wpos.x + 4 * g_Scale, y), rowH - 2, textX);
 
         const int next = (int)(cw::u16)(at + len);
         // the seam of the ring: FFFF ends above this rule, 0000 starts below it
@@ -484,12 +485,15 @@ static void ByteColumn(const char* id, cw::GuiSession& g, cw::s16 seg, int byteC
                        const std::vector<PtrHit>& hits, float height,
                        bool startAtEnd = false)
 {
+    // The stack has one row more than it has bytes: SP starts out just past the
+    // end, and that is where an empty stack points.
+    const int lastOff = startAtEnd ? byteCount : byteCount - 1;
     // where each pointer lands in this block (-1: not here)
     std::vector<int> at(hits.size(), -1);
     for (size_t i = 0; i < hits.size(); i++)
     {
         const int o = OffsetInSegment(hits[i].lin, seg);
-        at[i] = (o >= 0 && o < byteCount) ? o : -1;
+        at[i] = (o >= 0 && o <= lastOff) ? o : -1;
     }
     const cw::Player& pl = g.player();
     ImGui::PushStyleColor(ImGuiCol_ChildBg, Hex(Col::Bg0));
@@ -497,19 +501,39 @@ static void ByteColumn(const char* id, cw::GuiSession& g, cw::s16 seg, int byteC
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(MemColPad(), ImGui::GetStyle().WindowPadding.y));
     ImGui::BeginChild(id, ImVec2(0, height), ImGuiChildFlags_Borders);
     ImGui::PopStyleVar();
-    // The stack grows downwards, so its interesting end is the bottom.
-    if (startAtEnd)
-    {
-        static std::map<std::string, bool> seen;
-        bool& done = seen[id];
-        if (!done) { done = true; ImGui::SetScrollY(ImGui::GetScrollMaxY()); }
-    }
     if (g_App.fontMono) ImGui::PushFont(g_App.fontMono, g_App.fontMonoSize * g_Scale);
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
     const float rowH = ImGui::GetTextLineHeightWithSpacing();
+    const int rowN = lastOff / 2 + 1;
+    {
+        // Keep a pointer in sight: when one has moved and none can be seen, or a
+        // new one has come in, the list goes to it. While nothing moves the
+        // scrolling is all yours.
+        struct Seen { bool primed = false; int seg = 0; std::vector<int> at; };
+        static std::map<ImGuiID, Seen> seen;
+        Seen& was = seen[ImGui::GetID("##seen")];
+        const float viewH = ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y * 2.0f;
+        auto inSight = [&](int off) {
+            const float y = (float)(off / 2) * rowH;
+            return y >= ImGui::GetScrollY() - 1.0f && y + rowH <= ImGui::GetScrollY() + viewH + 1.0f;
+        };
+        int go = -1;
+        if (!was.primed || was.at != at || was.seg != (int)seg)
+        {
+            bool any = false;
+            for (int o : at) if (o >= 0 && inSight(o)) any = true;
+            const bool grew = was.primed && at.size() > was.at.size();
+            if (grew && at.back() >= 0 && !inSight(at.back())) go = at.back();
+            else if (!any || !was.primed) for (int o : at) if (o >= 0) { go = o; break; }
+            // The stack grows downwards, so its interesting end is the bottom.
+            if (go < 0 && !was.primed && startAtEnd) go = lastOff;
+        }
+        if (go >= 0) ImGui::SetScrollY(ImMax(0.0f, (float)(go / 2) * rowH - viewH * 0.5f));
+        was.primed = true; was.seg = (int)seg; was.at = at;
+    }
     ImGuiListClipper clip;
-    clip.Begin((byteCount + 1) / 2, rowH);
+    clip.Begin(rowN, rowH);
     while (clip.Step())
     {
         for (int row = clip.DisplayStart; row < clip.DisplayEnd; row++)
@@ -519,9 +543,20 @@ static void ByteColumn(const char* id, cw::GuiSession& g, cw::s16 seg, int byteC
             ImGui::TextColored(Hex(Col::TextDim, 0.6f), "%04X", (unsigned)off);
             const ImVec2 idxMn = ImGui::GetItemRectMin();
             float contentX = 0.0f;
-            for (int k = 0; k < 2 && off + k < byteCount; k++)
+            for (int k = 0; k < 2; k++)
             {
                 ImGui::SameLine(0, 6 * g_Scale);
+                if (off + k >= byteCount)
+                {
+                    // past the end: nothing to read, but SP may stand here
+                    ImGui::TextColored(Hex(Col::TextDim, 0.4f), "--");
+                    const ImVec2 emn = ImGui::GetItemRectMin(), emx = ImGui::GetItemRectMax();
+                    if (k == 0) contentX = emn.x;
+                    if (std::find(at.begin(), at.end(), off + k) != at.end())
+                        PointerRing(dl, ImVec2(emn.x - 3 * g_Scale, emn.y - 1), ImVec2(emx.x + 3 * g_Scale, emx.y + 1),
+                                    3 * g_Scale, 1.6f * g_Scale);
+                    continue;
+                }
                 const unsigned bv = (unsigned)MemAt(pl, seg, off + k);
                 ImGui::TextColored(Hex(Col::Text, 0.9f), "%02X", bv);
                 const ImVec2 bmn = ImGui::GetItemRectMin(), bmx = ImGui::GetItemRectMax();
@@ -544,14 +579,29 @@ static void ByteColumn(const char* id, cw::GuiSession& g, cw::s16 seg, int byteC
                 if (EditIsByte(lin)) EditPlace(bmn, bmx);
             }
             // the names go over the row's index (a click moves one over the bytes)
-            int k = 0;
+            std::vector<const char*> tags;
             for (size_t i = 0; i < hits.size(); i++)
-                if (at[i] == off || at[i] == off + 1)
-                    PointerListTag(id, hits[i].name, idxMn, rowH, contentX, k++);
+                if (at[i] == off || at[i] == off + 1) tags.push_back(hits[i].name);
+            PointerListTag(id, tags, idxMn, rowH, contentX);
             (void)p;
         }
     }
     clip.End();
+    // where the pointers are, on the scrollbar: the ones out of sight too
+    if (ImGui::GetScrollMaxY() > 0.0f)
+    {
+        const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+        const float sb = ImGui::GetStyle().ScrollbarSize;
+        dl->PushClipRect(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), false);
+        for (int o : at)
+            if (o >= 0)
+            {
+                const float y = wp.y + 4.0f + (ws.y - 8.0f) * ((float)(o / 2) + 0.5f) / (float)rowN;
+                dl->AddRectFilled(ImVec2(wp.x + ws.x - sb, y - 1.5f * g_Scale), ImVec2(wp.x + ws.x - 1, y + 1.5f * g_Scale),
+                                  HexU(g_App.hlColor), 1.0f);
+            }
+        dl->PopClipRect();
+    }
     EditField();       // a byte being edited, if it is one of these
 
     if (g_App.fontMono) ImGui::PopFont();
@@ -792,6 +842,27 @@ static void DrawLookupTable(cw::GuiSession& g, int wi, int maxRows)
 
         ImGui::SameLine(0, 8 * g_Scale);
         ImGui::AlignTextToFramePadding();
+        if (LookIsPointerText(S.look[i]))
+        {
+            // the ring in its own colour, so the two read as one thing -- and
+            // the switch for it: hollow and crossed out, this one is not marked
+            const float rs = 16 * g_Scale;
+            BtnState r = BareButton("##mark", ImVec2(rs, ImGui::GetFrameHeight()));
+            const ImVec2 c((r.mn.x + r.mx.x) * 0.5f, (r.mn.y + r.mx.y) * 0.5f);
+            const bool shown = LookShown(i);
+            ImDrawList* rl = ImGui::GetWindowDrawList();
+            const ImU32 rc = shown ? HexU(S.hlColor) : HexU(Col::TextDim, r.hovered ? 1.0f : 0.6f);
+            rl->AddCircle(c, (r.hovered ? 4.5f : 3.5f) * g_Scale, rc, 12, 1.6f * g_Scale);
+            if (!shown) rl->AddLine(ImVec2(c.x - 5 * g_Scale, c.y + 5 * g_Scale), ImVec2(c.x + 5 * g_Scale, c.y - 5 * g_Scale), rc, 1.4f * g_Scale);
+            if (r.hovered) ImGui::SetTooltip(shown ? "Marked in the arena, the stack, the shared page and the code\nClick: don't mark this one"
+                                                   : "Not marked in the panels\nClick: mark it");
+            if (r.clicked)
+            {
+                if (!S.lookMarks) { S.lookMarks = true; S.lookHide &= ~(1u << i); }
+                else S.lookHide ^= 1u << i;
+            }
+            ImGui::SameLine(0, 4 * g_Scale);
+        }
         const float room = ImGui::GetContentRegionAvail().x - xW - 6 * g_Scale;
         const ImVec2 at = ImGui::GetCursorScreenPos();
         std::string text, tip;
@@ -806,8 +877,7 @@ static void DrawLookupTable(cw::GuiSession& g, int wi, int maxRows)
                 snprintf(b, sizeof(b), v.size == 1 ? "%04X:%04X   %02X" : "%04X:%04X   %04X", v.seg, v.off, (unsigned)v.num);
                 text = b;
                 const int inArena = OffsetInSegment(v.lin, (cw::s16)cw::War::ARENA_SEGMENT);
-                snprintf(b, sizeof(b), "Points at %04X:%04X%s\nThe %s there is %0*Xh = %d\n\n"
-                                       "Ringed in the arena, the stack, the shared page and the code", v.seg, v.off,
+                snprintf(b, sizeof(b), "Points at %04X:%04X%s\nThe %s there is %0*Xh = %d", v.seg, v.off,
                          inArena >= 0 ? "" : " -- outside the arena", v.size == 1 ? "byte" : "word", v.size * 2, (unsigned)v.num, (int)v.num);
                 tip = b;
             }
@@ -824,14 +894,8 @@ static void DrawLookupTable(cw::GuiSession& g, int wi, int maxRows)
         const bool over = ImGui::IsItemHovered();
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->PushClipRect(at, ImVec2(at.x + room, at.y + ImGui::GetFrameHeight()), true);
-        float tx = at.x;
+        const float tx = at.x;
         const float ty = at.y + ImGui::GetStyle().FramePadding.y;
-        if (LookIsPointerText(S.look[i]))
-        {
-            // the ring's own colour, so the two read as one thing
-            dl->AddCircle(ImVec2(tx + 5 * g_Scale, at.y + ImGui::GetFrameHeight() * 0.5f), 3.5f * g_Scale, HexU(S.hlColor), 12, 1.6f * g_Scale);
-            tx += 16 * g_Scale;
-        }
         if (S.fontMono) ImGui::PushFont(S.fontMono, 0.0f);
         dl->AddText(ImVec2(tx, ty), ink, text.c_str());
         if (S.fontMono) ImGui::PopFont();
@@ -878,6 +942,8 @@ static void DrawLookupTable(cw::GuiSession& g, int wi, int maxRows)
     {
         for (int i = drop; i + 1 < S.lookN; i++) memcpy(S.look[i], S.look[i + 1], sizeof(S.look[i]));
         S.look[--S.lookN][0] = 0;
+        // the rows after it move up, and their switches with them
+        S.lookHide = (S.lookHide & ((1u << drop) - 1u)) | ((S.lookHide >> (drop + 1)) << drop);
     }
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
@@ -1114,8 +1180,36 @@ static void DrawWarriorInspector(cw::GuiSession& g, int wi, bool popped)
         FlagBits((cw::u16)flagsNow, wi);
         g_RegCellW = 0.0f;
 
-        caption("LOOKUP", "[ ] is a pointer, anything else a number");
-        DrawLookupTable(g, wi, 4);
+        // the lookup table folds away under its caption
+        {
+            ImGui::Dummy(ImVec2(0, 3 * g_Scale));
+            ImGui::PushFont(NULL, ImGui::GetFontSize() * 0.82f);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const float th = ImGui::GetTextLineHeight(), cw = ImGui::CalcTextSize("LOOKUP").x + 14 * g_Scale;
+            BtnState b = BareButton("##lookfold", ImVec2(cw, th));
+            const ImU32 ink = HexU(b.hovered ? Col::Text : Col::TextDim, b.hovered ? 1.0f : 0.85f);
+            const ImVec2 c(b.mn.x + 4 * g_Scale, (b.mn.y + b.mx.y) * 0.5f);
+            const float a = 3.2f * g_Scale;
+            if (g_App.lookOpen) dl->AddTriangleFilled(ImVec2(c.x - a, c.y - a * 0.6f), ImVec2(c.x + a, c.y - a * 0.6f), ImVec2(c.x, c.y + a), ink);
+            else                dl->AddTriangleFilled(ImVec2(c.x - a * 0.6f, c.y - a), ImVec2(c.x + a, c.y), ImVec2(c.x - a * 0.6f, c.y + a), ink);
+            dl->AddText(ImVec2(b.mn.x + 12 * g_Scale, b.mn.y), ink, "LOOKUP");
+            if (b.hovered) ImGui::SetTooltip(g_App.lookOpen ? "Hide the table" : "Show the table");
+            if (b.clicked) g_App.lookOpen = !g_App.lookOpen;
+            bool anyPtr = false;
+            for (int i = 0; i < g_App.lookN; i++) if (LookIsPointerText(g_App.look[i])) anyPtr = true;
+            if (anyPtr)
+            {
+                const char* t = g_App.lookMarks ? "hide pointers" : "show pointers";
+                const float tw = ImGui::CalcTextSize(t).x;
+                ImGui::SameLine(0, 10 * g_Scale);
+                BtnState m = BareButton("##lookmarks", ImVec2(tw, th));
+                dl->AddText(m.mn, HexU(m.hovered ? Col::Text : Col::Accent), t);
+                if (m.hovered) ImGui::SetTooltip("Every pointer's ring and tag, in the arena, the stack, the shared page and the code");
+                if (m.clicked) g_App.lookMarks = !g_App.lookMarks;
+            }
+            ImGui::PopFont();
+        }
+        if (g_App.lookOpen) DrawLookupTable(g, wi, 4);
         DrawConstants(g, wi);
 
         ImGui::Dummy(ImVec2(0, 3 * g_Scale));

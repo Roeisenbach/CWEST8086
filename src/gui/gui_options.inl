@@ -807,6 +807,9 @@ static void DrawOptionsWindow()
             DrawLookupTable(S.game, wi, 0);
         }
         g_OptRows = 1;
+        OptToggle("Show the table under the registers", &S.lookOpen);
+        OptToggle("Mark the pointers in the panels", &S.lookMarks,
+                  "Their rings and tags. One pointer alone is switched off by the ring beside it in the table.");
         OptColour("Ring colour", &S.hlColor);
         OptCardEnd();
 

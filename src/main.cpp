@@ -494,6 +494,9 @@ struct AppState
     // ones in brackets are pointers, and the byte each points at is ringed.
     char                look[kLookMax][64] = {};
     int                 lookN = 0;
+    unsigned            lookHide = 0;       // bit i: row i's pointer is not marked in the panels
+    bool                lookOpen = true;    // the table is unfolded under the registers
+    bool                lookMarks = true;   // pointers are marked in the panels at all
     unsigned            hlColor = 0xF2B549;
     // Every second instruction around IP shaded, so instruction boundaries
     // read straight off the arena.
@@ -1994,6 +1997,9 @@ static void ApplyTheme()
     c[ImGuiCol_TableRowBgAlt]         = Hex(Col::Text, 0.035f);
     c[ImGuiCol_TextSelectedBg]        = Hex(Col::Accent, 0.30f);
     c[ImGuiCol_NavCursor]             = Hex(Col::Accent, 0.7f);
+    // stock ImGui's is white: nowhere to be seen on a light theme
+    c[ImGuiCol_InputTextCursor]       = Hex(Col::Accent);
+    s.InputTextCursorSize             = 2.0f;
     c[ImGuiCol_ModalWindowDimBg]      = ImVec4(0, 0, 0, 0.55f);
 
     if (g_Scale != 1.0f)
@@ -4838,10 +4844,25 @@ static bool LookIsPointerText(const char* t)
     // nothing but a size or a segment in front, nothing after
     return (close == std::string::npos || close + 1 == s.size()) && s.find_first_of("+-*/%&|^(<>~0123456789") >= open;
 }
+static bool LookShown(int i) { return g_App.lookMarks && !(g_App.lookHide & (1u << i)) && LookIsPointerText(g_App.look[i]); }
 static bool AnyLookPointer()
 {
-    for (int i = 0; i < g_App.lookN; i++) if (LookIsPointerText(g_App.look[i])) return true;
+    for (int i = 0; i < g_App.lookN; i++) if (LookShown(i)) return true;
     return false;
+}
+
+// What a row's pointer is called on its tags: the expression without its outer
+// brackets, and cut short when it is a long one, so a tag covers little.
+static const char* LookTag(int i)
+{
+    static char tag[kLookMax][20];
+    std::string s = g_App.look[i];
+    while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
+    const size_t open = s.find('[');
+    if (open != std::string::npos && s.back() == ']') s = s.substr(0, open) + s.substr(open + 1, s.size() - open - 2);
+    if (s.size() > 13) s = s.substr(0, 11) + "..";
+    snprintf(tag[i], sizeof(tag[i]), "%s", s.c_str());
+    return tag[i];
 }
 
 static Ref RefOfWarrior(cw::GuiSession& g, int wi);
@@ -4870,8 +4891,8 @@ static std::vector<PtrHit> PointerHits(cw::GuiSession& g, int wi, bool withIp)
     if (!g_App.lookN || wi < 0 || wi >= g.numWarriors()) return out;
     const std::vector<LookValue>& v = LookValues(g, wi);
     for (int i = 0; i < g_App.lookN && i < (int)v.size(); i++)
-        if (v[(size_t)i].ok && v[(size_t)i].pointer && (withIp || !v[(size_t)i].isIp))
-            out.push_back({ v[(size_t)i].lin, g_App.look[i] });
+        if (LookShown(i) && v[(size_t)i].ok && v[(size_t)i].pointer && (withIp || !v[(size_t)i].isIp))
+            out.push_back({ v[(size_t)i].lin, LookTag(i) });
     return out;
 }
 
@@ -4903,32 +4924,46 @@ static void PointerRing(ImDrawList* dl, const ImVec2& mn, const ImVec2& mx, floa
                 HairlineFor(ring, 0.6f), ImMax(0.0f, rounding - 1.0f), 0, 1.0f);
 }
 
-// A pointer's name in a list (stack, shared page, code): it sits over the
-// row's index, and a click moves it over the row's content instead -- one or
-// the other is always covered, so the click is how to read what is under it.
-// Several on one row line up side by side. Returns the tag's width.
+// The pointers on one row of a list (stack, shared page, code), as one tag: it
+// sits over the row's index, and a click moves it over the row's content
+// instead -- one or the other is always covered, so the click is how to read
+// what is under it. It is never wider than the index, whatever the expression
+// is called, so moving it does uncover the bytes.
 static std::map<std::string, bool> g_TagOnContent;
-static float PointerListTag(const char* panel, const char* name, const ImVec2& indexMn, float rowH,
-                            float contentX, int k)
+static void PointerListTag(const char* panel, const std::vector<const char*>& names, const ImVec2& indexMn, float rowH,
+                           float contentX)
 {
+    if (names.empty()) return;
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const std::string key = std::string(panel) + "|" + name;
-    bool& onContent = g_TagOnContent[key];
-    ImGui::PushFont(NULL, ImGui::GetFontSize() * 0.8f);
-    const ImVec2 ts = ImGui::CalcTextSize(name);
-    const float w = ts.x + 8 * g_Scale, h = ImMin(rowH - 1.0f, ts.y + 3 * g_Scale);
-    const float x = (onContent ? contentX : indexMn.x - 2 * g_Scale) + k * (w + 2 * g_Scale);
+    bool on = false;
+    for (const char* n : names) if (g_TagOnContent[std::string(panel) + "|" + n]) on = true;
+    std::string text = names.size() == 1 ? std::string(names[0]) : "x" + std::to_string((int)names.size());
+    const float w = ImMax(20.0f * g_Scale, contentX - indexMn.x - 3 * g_Scale);
+    const float room = w - 6 * g_Scale;
+    // smaller to fit, down to what can still be read; then cut
+    const float full = ImGui::GetFontSize() * 0.8f;
+    ImGui::PushFont(NULL, full);
+    float need = ImGui::CalcTextSize(text.c_str()).x;
+    ImGui::PopFont();
+    ImGui::PushFont(NULL, need > room ? ImMax(full * room / need, full * 0.72f) : full);
+    while (text.size() > 2 && ImGui::CalcTextSize(text.c_str()).x > room + 1.0f)
+        text = text.substr(0, text.size() - (text.back() == '.' ? 3 : 2)) + ".";
+    const ImVec2 ts = ImGui::CalcTextSize(text.c_str());
+    const float h = ImMin(rowH - 1.0f, ts.y + 3 * g_Scale);
+    const float x = on ? contentX - 2 * g_Scale : indexMn.x - 2 * g_Scale;
     const ImVec2 mn(x, indexMn.y + (rowH - h) * 0.5f - 1.0f), mx(x + w, mn.y + h);
     const ImU32 bg = HexU(g_App.hlColor);
     dl->AddRectFilled(mn, mx, bg, h * 0.5f);
-    dl->AddText(ImVec2(mn.x + 4 * g_Scale, mn.y + (h - ts.y) * 0.5f), HairlineFor(bg, 1.0f), name);
+    dl->AddText(ImVec2(mn.x + (w - ts.x) * 0.5f, mn.y + (h - ts.y) * 0.5f), HairlineFor(bg, 1.0f), text.c_str());
     ImGui::PopFont();
     if (ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(mn, mx))
     {
-        ImGui::SetTooltip("%s\nClick: move it over the %s", name, onContent ? "index" : "content");
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) onContent = !onContent;
+        std::string all;
+        for (const char* n : names) all += std::string(n) + "\n";
+        ImGui::SetTooltip("%sClick: move it over the %s", all.c_str(), on ? "index" : "content");
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            for (const char* n : names) g_TagOnContent[std::string(panel) + "|" + n] = !on;
     }
-    return w;
 }
 
 #include "gui/gui_inspector.inl"   // registers / flags / code / stack / shared panels
@@ -4947,7 +4982,7 @@ static float ArenaTagW()
     ImGui::PushFont(NULL, ImGui::GetFontSize() * 0.8f);
     float w = 0.0f;
     for (int i = 0; i < g_App.lookN; i++)
-        if (LookIsPointerText(g_App.look[i])) w = ImMax(w, ImGui::CalcTextSize(g_App.look[i]).x);
+        if (LookShown(i)) w = ImMax(w, ImGui::CalcTextSize(LookTag(i)).x);
     w = ImMin(w, 110.0f * g_Scale) + 12 * g_Scale;
     ImGui::PopFont();
     return w;
@@ -6180,6 +6215,7 @@ static std::string SettingsPath()
     B(autoSave)                                                                \
     B(asmUpperCase)       B(showAsmGutter)     B(dblClickDisasm)               \
     B(followSS)           B(followES)          B(followCS)                     \
+    B(lookOpen)           B(lookMarks)         U(lookHide)                     \
     B(arenaInsnBands)     I(arenaInsnWho)      I(arenaInsnReach)               \
     B(breakStartsWith)    B(breakOnTimeline)                                   \
     B(folderAssemble)     B(folderDisassemble)                                 \

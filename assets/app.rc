@@ -6,17 +6,17 @@
 //   GLFW_ICON  -- the name GLFW looks up with LoadIcon() when it creates the
 //                 window class, so the window and Alt+Tab match.
 //
-// The version people see is the text "1.01" -- the zip, the setup and Settings >
+// The version people see is the text "1.02" -- the zip, the setup and Settings >
 // Apps take it from ProductVersion below. Windows also wants it as four numbers,
-// and a 01 cannot be one of them, so there 1.01 is 1,1,0,0.
+// and a 02 cannot be one of them, so there 1.02 is 1,2,0,0.
 //
 // Regenerate app.ico with:  python tools/makeicon.py
 1         ICON "app.ico"
 GLFW_ICON ICON "app.ico"
 
 1 VERSIONINFO
-FILEVERSION     1,1,0,0
-PRODUCTVERSION  1,1,0,0
+FILEVERSION     1,2,0,0
+PRODUCTVERSION  1,2,0,0
 FILEOS          0x4L
 FILETYPE        0x1L
 BEGIN
@@ -25,11 +25,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "CWEST8086 - Core Wars Editor, Simulator and Tournaments"
-            VALUE "FileVersion",     "1.01"
+            VALUE "FileVersion",     "1.02"
             VALUE "InternalName",    "cwest8086"
             VALUE "OriginalFilename","CWEST8086.exe"
             VALUE "ProductName",     "CWEST8086"
-            VALUE "ProductVersion",  "1.01"
+            VALUE "ProductVersion",  "1.02"
         END
     END
     BLOCK "VarFileInfo"
